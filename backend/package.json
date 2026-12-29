@@ -6,13 +6,14 @@
     "dev:api": "tsx watch src/server.ts",
     "dev:scheduler": "tsx src/scheduler.ts",
     "dev:checks": "tsx src/workers/check-worker.ts",
+    "dev:email": "tsx src/workers/email-worker.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "start": "node dist/server.js",
     "db:migrate": "tsx src/db/migrate.ts",
     "test": "vitest run tests/unit/ tests/integration/health.test.ts tests/integration/probe.test.ts",
-    "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts",
-    "test:pipeline": "vitest run tests/integration/pipeline.test.ts"
+    "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts tests/integration/incidents.test.ts tests/integration/notifications.test.ts tests/integration/events.test.ts",
+    "test:pipeline": "vitest run --no-file-parallelism tests/integration/pipeline.test.ts tests/integration/email-pipeline.test.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",
@@ -22,14 +23,18 @@
     "ioredis": "^6.2.0",
     "ipaddr.js": "^2.5.0",
     "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^11.4.1",
     "pg": "^8.16.3"
   },
   "devDependencies": {
     "@types/express": "^5.0.3",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.0.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.15.5",
+    "@types/smtp-server": "^3.5.13",
     "@types/supertest": "^6.0.3",
+    "smtp-server": "^3.23.5",
     "supertest": "^7.1.4",
     "tsx": "^4.20.5",
     "typescript": "~5.9.2",

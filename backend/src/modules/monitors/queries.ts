@@ -5,6 +5,7 @@ import { unauthenticated } from '../../middleware/auth.js';
 import { ApiError } from '../../middleware/error.js';
 import { initialDueAt, type Priority } from '../../scheduling/policy.js';
 import { cancelPendingRun } from '../checks/runs.js';
+import { findOpenIncident } from '../incidents/queries.js';
 
 export const statuses = ['ACTIVE', 'PAUSED', 'ARCHIVED'] as const;
 export const healthStates = ['UNKNOWN', 'HEALTHY', 'DEGRADED', 'SUSPECTED', 'DOWN', 'RECOVERING'] as const;
@@ -144,14 +145,22 @@ export async function setMonitorStatus(pool: Pool, ownerId: string, id: string, 
     }
 
     const resuming = status === 'ACTIVE';
+    const incident = status === 'PAUSED' ? undefined : await findOpenIncident(client, id);
+    if (status === 'ARCHIVED' && incident) {
+      throw new ApiError(409, 'OPEN_INCIDENT', 'Resolve the open incident before archiving this monitor.');
+    }
+    if (resuming && incident?.recovery_started_at) {
+      await client.query('UPDATE incidents SET recovery_started_at = NULL WHERE id = $1', [incident.id]);
+    }
     const { rows: [updated] } = await client.query<MonitorRow>(
       `UPDATE monitors SET status = $3, next_check_at = $4,
-         health = CASE WHEN $5 THEN 'UNKNOWN' ELSE health END,
+         health = CASE WHEN $5 THEN $6 ELSE health END,
          healthy_streak = CASE WHEN $5 THEN 0 ELSE healthy_streak END,
-         first_failure_at = CASE WHEN $5 THEN NULL ELSE first_failure_at END,
+         first_failure_at = CASE WHEN $5 THEN $7 ELSE first_failure_at END,
          revision = revision + 1, updated_at = clock_timestamp()
        WHERE user_id = $1 AND id = $2 RETURNING ${columns}`,
-      [ownerId, id, status, resuming ? freshDueAt(current.priority) : null, resuming],
+      [ownerId, id, status, resuming ? freshDueAt(current.priority) : null, resuming,
+        incident ? 'DOWN' : 'UNKNOWN', incident?.first_failure_at ?? null],
     );
     await cancelPendingRun(client, id);
     return updated;

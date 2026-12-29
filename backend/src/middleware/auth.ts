@@ -1,5 +1,6 @@
 import { parseCookie } from 'cookie';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import jwt, { type JwtPayload } from 'jsonwebtoken';
 import type { Pool } from 'pg';
 import type { AuthConfig } from '../config/env.js';
 import { sessionCookie, verifySession } from '../modules/auth/session.js';
@@ -17,7 +18,7 @@ export type UserRow = {
 
 export type AccountRow = UserRow & { password_hash: string; token_version: number };
 
-export type AuthenticatedResponse = Response<unknown, { user: AccountRow }>;
+export type AuthenticatedResponse = Response<unknown, { user: AccountRow; sessionExpiresAt: number }>;
 
 export function unauthenticated() {
   return new ApiError(401, 'UNAUTHENTICATED', 'Sign in to continue.');
@@ -36,7 +37,7 @@ export function requireSession(getPool: GetAccountPool, config: AuthConfig) {
   return async (request: Request, response: AuthenticatedResponse, next: NextFunction) => {
     const token = parseCookie(request.headers.cookie ?? '')[sessionCookie];
     const session = token && verifySession(config, token);
-    if (!session) {
+    if (!token || !session) {
       throw unauthenticated();
     }
 
@@ -51,6 +52,8 @@ export function requireSession(getPool: GetAccountPool, config: AuthConfig) {
     }
 
     response.locals.user = user;
+    // The signature and expiry were checked by verifySession.
+    response.locals.sessionExpiresAt = (jwt.decode(token) as JwtPayload & { exp: number }).exp * 1000;
     next();
   };
 }

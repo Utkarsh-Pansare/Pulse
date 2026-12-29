@@ -35,6 +35,15 @@ describe('checks queue settings', () => {
     expect(() => validateCheckEnvironment({ CHECK_CONCURRENCY: '1.5' }, 'worker')).toThrow(/CHECK_CONCURRENCY/);
   });
 
+  it('validates priority aging only for processes that run the scheduler', () => {
+    expect(validateCheckEnvironment({}, 'scheduler').priorityAgingMs).toBe(5000);
+    expect(validateCheckEnvironment({ PRIORITY_AGING_MS: '2500' }, 'scheduler').priorityAgingMs).toBe(2500);
+    for (const invalid of ['0', '-1', '1.5']) {
+      expect(() => validateCheckEnvironment({ PRIORITY_AGING_MS: invalid }, 'scheduler')).toThrow(/PRIORITY_AGING_MS/);
+    }
+    expect(() => validateCheckEnvironment({ PRIORITY_AGING_MS: 'invalid' }, 'worker')).not.toThrow();
+  });
+
   it('accepts only the canonical positive dispatch generation for a run', () => {
     const runId = randomUUID();
     expect(dispatchJobId(runId, 2)).toBe(`${runId}-2`);
@@ -56,10 +65,11 @@ describe('dispatch', () => {
     const query = vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql === 'BEGIN') inTransaction = true;
       if (sql === 'COMMIT' || sql === 'ROLLBACK') inTransaction = false;
-      if (sql.includes('SELECT m.id FROM monitor_runs')) return { rows: now >= after ? [{ id: monitorId }] : [] };
-      if (sql.includes('UPDATE monitor_runs r SET dispatch_attempt')) {
+      if (sql.includes('SELECT clock_timestamp() AS now')) return { rows: [{ now: new Date(now) }] };
+      if (sql.includes('SELECT m.id, r.run_id')) return { rows: now >= after ? [{ id: monitorId, run_id: runId }] : [] };
+      if (sql.includes('INSERT INTO monitor_runs AS slot')) {
         attempt += 1;
-        after = now + Number(params?.[2]);
+        after = now + Number(params?.[3]);
         return { rows: [{ monitor_id: monitorId, run_id: runId, dispatch_attempt: attempt }] };
       }
       return { rows: [] };
@@ -73,7 +83,7 @@ describe('dispatch', () => {
         return [];
       }),
     };
-    const tick = () => dispatchChecks(pool, queue, { leaseMs: 6000, rate: 10 });
+    const tick = () => dispatchChecks(pool, queue, { leaseMs: 6000, rate: 10, priorityAgingMs: 5000 });
     return { tick, runId, queue, query, advance: (ms: number) => { now += ms; } };
   }
 
@@ -98,5 +108,37 @@ describe('dispatch', () => {
     expect(query.mock.calls.some(([sql]) => sql.includes('r.lease_until <='))).toBe(true);
     expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO monitor_runs'))).toBe(false);
     expect(queue.addBulk).not.toHaveBeenCalled();
+  });
+
+  it('applies the remaining queue budget before reservation and restores selection order after the write', async () => {
+    const first = { id: randomUUID(), run_id: null };
+    const second = { id: randomUUID(), run_id: randomUUID() };
+    const now = new Date('2026-01-01T00:00:00Z');
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT clock_timestamp() AS now')) return { rows: [{ now }] };
+      if (sql.includes('SELECT m.id, r.run_id')) {
+        expect(sql).toMatch(/ORDER BY [\s\S]+ DESC, COALESCE\(r.scheduled_at, m.next_check_at\), m.id LIMIT/);
+        expect(params?.slice(2)).toEqual([now, 5000, 2]);
+        return { rows: [first, second] };
+      }
+      if (sql.includes('INSERT INTO monitor_runs AS slot')) {
+        const runIds = params?.[5] as string[];
+        return { rows: [
+          { monitor_id: second.id, run_id: second.run_id, dispatch_attempt: 3 },
+          { monitor_id: first.id, run_id: runIds[0], dispatch_attempt: 1 },
+        ] };
+      }
+      return { rows: [] };
+    });
+    const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pool;
+    const addBulk = vi.fn(async () => []);
+    await dispatchChecks(pool, {
+      isPaused: async () => false, getJobCounts: async () => ({ waiting: 17, active: 1 }), addBulk,
+    }, { leaseMs: 6000, rate: 10, priorityAgingMs: 5000 });
+    const [firstRunId] = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO monitor_runs AS slot'))![1]![5] as string[];
+    expect(addBulk).toHaveBeenCalledExactlyOnceWith([
+      { name: 'checks', data: { runId: firstRunId }, opts: { jobId: dispatchJobId(firstRunId, 1) } },
+      { name: 'checks', data: { runId: second.run_id }, opts: { jobId: dispatchJobId(second.run_id, 3) } },
+    ]);
   });
 });

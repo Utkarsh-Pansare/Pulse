@@ -17,7 +17,8 @@ async function getPool() {
 }
 
 const host = auth.secure ? undefined : '127.0.0.1';
-const server = createApp({ getPool, auth, monitors, manualCheckLimit }).listen({ port, host }, (error) => {
+const app = createApp({ getPool, auth, monitors, manualCheckLimit });
+const server = app.listen({ port, host }, (error) => {
   if (error) {
     console.error(`Could not start the API on port ${port}.`);
     process.exitCode = 1;
@@ -33,6 +34,7 @@ function shutdown() {
     return;
   }
   shuttingDown = true;
+  app.closeEventStreams();
   server.close(async (error) => {
     try {
       const pool = await poolPromise;

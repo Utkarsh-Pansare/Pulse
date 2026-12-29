@@ -32,11 +32,14 @@ export function checkQuery(request: Request, allowed: string[] = []) {
 }
 
 export function readId(request: Request, field = 'id') {
-  const id = request.params[field];
-  if (typeof id !== 'string' || !uuid.test(id)) {
+  return readUuid(request.params[field], field);
+}
+
+export function readUuid(value: unknown, field: string) {
+  if (typeof value !== 'string' || !uuid.test(value)) {
     throw validationError({ [field]: 'Expected a UUID.' });
   }
-  return id;
+  return value;
 }
 
 function readName(value: unknown) {

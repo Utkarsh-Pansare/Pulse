@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool } from 'pg';
@@ -45,6 +46,7 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
   let producer: ReturnType<typeof createChecksQueue>;
   let origin: string;
   let api: ReturnType<typeof request>;
+  let simulatorStartedAt: number;
   const cookie = `pulse_session=${signSession(auth, owner, 0)}`;
 
   function makeQueue(namespace: string) {
@@ -67,6 +69,7 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     simulator.on('request', (req) => seen.push(req.url ?? ''));
     simulator.listen(0, '127.0.0.1');
     await once(simulator, 'listening');
+    simulatorStartedAt = performance.now();
     origin = `http://127.0.0.1:${(simulator.address() as AddressInfo).port}`;
     monitorConfig = validateMonitorEnvironment({ NODE_ENV: 'test', SIMULATOR_ORIGIN: origin });
     api = request(createApp({ auth, monitors: monitorConfig, getPool: async () => pool }));
@@ -87,7 +90,14 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
       (async () => {
         if (!pool) return;
         try {
-          for (const table of ['check_results', 'monitor_runs']) {
+          for (const table of ['notifications', 'incident_events']) {
+            await pool.query(
+              `DELETE FROM ${table} WHERE incident_id IN (
+                 SELECT i.id FROM incidents i JOIN monitors m ON m.id = i.monitor_id WHERE m.user_id = $1
+               )`, [owner],
+            );
+          }
+          for (const table of ['incidents', 'check_results', 'monitor_runs']) {
             await pool.query(`DELETE FROM ${table} WHERE monitor_id IN (SELECT id FROM monitors WHERE user_id = $1)`, [owner]);
           }
           await pool.query('DELETE FROM monitors WHERE user_id = $1', [owner]);
@@ -181,6 +191,7 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     const healthyPath = '/healthy?scheduled';
     const timeoutPath = '/timeout?manual';
     const scheduled = await makeMonitor(healthyPath, -100);
+    await pool.query('UPDATE monitors SET healthy_streak = 9 WHERE id = $1', [scheduled]);
     const requested = await makeMonitor(timeoutPath);
     const before = await state(requested);
     const receipt = await manual(requested);
@@ -197,8 +208,8 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     expect((await observation(requested)).run_id).toBe(runId);
     expect(await state(requested)).toEqual(before);
     expect(await state(scheduled)).toMatchObject({
-      health: 'HEALTHY', last_check_at: healthy.finished_at,
-      next_check_at: new Date(healthy.started_at.getTime() + 30_000),
+      health: 'HEALTHY', last_check_at: healthy.finished_at, healthy_streak: 10,
+      next_check_at: new Date(healthy.started_at.getTime() + 60_000),
     });
     const jobId = dispatchJobId(healthy.run_id, 1);
     const applied = await completed(jobId);
@@ -206,6 +217,9 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     await producer.queue.add(checksQueueName, { runId: healthy.run_id }, { jobId });
     await completed(jobId);
     expect((await observation(scheduled)).run_id).toBe(healthy.run_id);
+    expect(await state(scheduled)).toMatchObject({
+      healthy_streak: 10, next_check_at: new Date(healthy.started_at.getTime() + 60_000),
+    });
     expect(seen.filter((path) => path === healthyPath || path === timeoutPath).sort()).toEqual([healthyPath, timeoutPath]);
   }, timeout);
 
@@ -317,7 +331,7 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     expect(result).toMatchObject({ run_id: runId, outcome: 'HEALTHY' });
     await completed(dispatchJobId(runId, 3));
     await completed(dispatchJobId(runId, 4));
-    expect(await state(id)).toMatchObject({ health: 'HEALTHY', first_failure_at: null, healthy_streak: 0 });
+    expect(await state(id)).toMatchObject({ health: 'HEALTHY', first_failure_at: null, healthy_streak: 1 });
     expect(seen.filter((requestPath) => requestPath === path)).toHaveLength(1);
   }, timeout);
 
@@ -363,5 +377,116 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     expect(await slot(interrupted)).toBeUndefined();
     expect(seen).not.toContain('/failure?abandoned');
     expect(seen).not.toContain('/failure?manual-expiry');
+  }, timeout);
+
+  it('dispatches an aged low-tier job through the last Redis slot under contention', async () => {
+    const namespace = `${prefix}-contention`;
+    const connection = makeQueue(namespace);
+    const lowPath = '/healthy?contention=low';
+    const criticalPath = '/healthy?contention=critical';
+    const [low, critical] = await Promise.all([makeMonitor(lowPath), makeMonitor(criticalPath)]);
+    const { rows: [{ now }] } = await pool.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+    await pool.query(
+      `UPDATE monitors SET priority = CASE WHEN id = $1 THEN 'LOW' ELSE 'CRITICAL' END,
+         healthy_streak = CASE WHEN id = $1 THEN 9 ELSE 0 END,
+         next_check_at = CASE WHEN id = $1 THEN $3::timestamptz - interval '10 seconds' ELSE $3 END
+       WHERE id IN ($1, $2)`, [low, critical, now],
+    );
+
+    const placeholderRun = randomUUID();
+    const blocker = await connection.queue.add(checksQueueName, { runId: placeholderRun }, {
+      jobId: dispatchJobId(placeholderRun, 1),
+    });
+    const options = { ...config, rate: 1, priorityAgingMs: 5000, monitorIds: [low, critical] };
+    await dispatchChecks(pool, connection.queue, options, now);
+    const winner = await slot(low);
+    expect(winner).toMatchObject({ state: 'PENDING', dispatch_attempt: 1 });
+    expect(await slot(critical)).toBeUndefined();
+    expect((await connection.queue.getWaiting()).map(({ data }) => data.runId)).toEqual([placeholderRun, winner.run_id]);
+
+    await blocker.remove();
+    await startWorker(namespace, 1);
+    const lowResult = await observation(low);
+    await completed(dispatchJobId(winner.run_id, 1), connection);
+    expect(lowResult).toMatchObject({ outcome: 'HEALTHY', run_id: winner.run_id });
+    expect(await state(low)).toMatchObject({
+      healthy_streak: 10, next_check_at: new Date(lowResult.started_at.getTime() + 120_000),
+    });
+
+    await pool.query('UPDATE monitors SET next_check_at = clock_timestamp() WHERE id = $1', [critical]);
+    await dispatchChecks(pool, connection.queue, options);
+    const criticalResult = await observation(critical);
+    await completed(dispatchJobId(criticalResult.run_id, 1), connection);
+    expect(criticalResult.outcome).toBe('HEALTHY');
+    expect(await state(critical)).toMatchObject({
+      healthy_streak: 1, next_check_at: new Date(criticalResult.started_at.getTime() + 5000),
+    });
+    const queueDelayMs = {
+      LOW: lowResult.started_at.getTime() - lowResult.scheduled_at.getTime(),
+      CRITICAL: criticalResult.started_at.getTime() - criticalResult.scheduled_at.getTime(),
+    };
+    expect(queueDelayMs.LOW).toBeGreaterThanOrEqual(10_000);
+    expect(queueDelayMs.CRITICAL).toBeGreaterThanOrEqual(0);
+    expect(seen.filter((path) => path === lowPath || path === criticalPath)).toEqual([lowPath, criticalPath]);
+  }, timeout);
+
+  it('opens and resolves one incident through the simulator, scheduler, Redis and worker', async () => {
+    const path = '/recovery?incident';
+    const id = await makeMonitor(path);
+    const options = { ...config, monitorIds: [id] };
+    const clock = vi.spyOn(performance, 'now');
+    let elapsedMs = 10_000;
+    function advanceSimulator(request: IncomingMessage) {
+      // The simulator reads its elapsed clock synchronously in the next request listener.
+      if (request.url === path) clock.mockReturnValueOnce(simulatorStartedAt + elapsedMs);
+    }
+    simulator.prependListener('request', advanceSimulator);
+    try {
+      await startWorker();
+      const expected = [
+        ['FAILED', 'SUSPECTED'], ['FAILED', 'DOWN'], ['HEALTHY', 'RECOVERING'], ['HEALTHY', 'HEALTHY'],
+      ];
+      const runIds: string[] = [];
+      for (const [outcome, health] of expected) {
+        elapsedMs = outcome === 'FAILED' ? 10_000 : 40_000;
+        await pool.query('UPDATE monitors SET next_check_at = clock_timestamp() WHERE id = $1', [id]);
+        await dispatchChecks(pool, producer.queue, options);
+        const result = await eventually('incident observation', async () => {
+          const { rows: [row] } = await pool.query(
+            'SELECT * FROM check_results WHERE monitor_id = $1 AND NOT (run_id = ANY($2::uuid[]))',
+            [id, runIds],
+          );
+          return row;
+        });
+        runIds.push(result.run_id);
+        await completed(dispatchJobId(result.run_id, 1));
+        expect(result.outcome).toBe(outcome);
+        const interval = health === 'SUSPECTED' ? 5_000 : 30_000;
+        const anchor = health === 'SUSPECTED' ? result.finished_at : result.started_at;
+        expect(await state(id)).toMatchObject({ health, next_check_at: new Date(anchor.getTime() + interval) });
+      }
+
+      const incidents = '/api/v1/incidents';
+      const list = await api.get(`${incidents}?monitorId=${id}`).set('Cookie', cookie).expect(200);
+      expect(list.body.data).toEqual([expect.objectContaining({ state: 'RESOLVED', cause: 'HTTP_STATUS' })]);
+      const incidentId = list.body.data[0].id;
+      const detail = await api.get(`${incidents}/${incidentId}`).set('Cookie', cookie).expect(200);
+      expect(detail.body.data.events).toEqual([
+        expect.objectContaining({ eventType: 'OPENED', runId: runIds[1] }),
+        expect.objectContaining({ eventType: 'RECOVERING', runId: runIds[2] }),
+        expect.objectContaining({ eventType: 'RESOLVED', runId: runIds[3] }),
+      ]);
+      const { rows } = await pool.query(
+        'SELECT event_type, state, attempts FROM notifications WHERE incident_id = $1 ORDER BY created_at, id', [incidentId],
+      );
+      expect(rows).toEqual([
+        { event_type: 'OPENED', state: 'PENDING', attempts: 0 },
+        { event_type: 'RESOLVED', state: 'PENDING', attempts: 0 },
+      ]);
+      expect(seen.filter((requestPath) => requestPath === path)).toHaveLength(4);
+    } finally {
+      simulator.off('request', advanceSimulator);
+      clock.mockRestore();
+    }
   }, timeout);
 });

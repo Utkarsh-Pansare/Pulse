@@ -4,8 +4,10 @@ import type { validateCheckEnvironment } from '../config/env.js';
 
 export type RedisTarget = ReturnType<typeof validateCheckEnvironment>['redis'];
 export type CheckJob = { runId: string };
+export type NotificationJob = { notificationId: string };
 
 export const checksQueueName = 'checks';
+export const notificationsQueueName = 'notifications';
 export const checksPrefix = 'pulse';
 
 export function checksConnection(redis: RedisTarget, worker = false) {
@@ -19,14 +21,14 @@ export function checksConnection(redis: RedisTarget, worker = false) {
   };
 }
 
-export function createChecksQueue(redis: RedisTarget, prefix = checksPrefix) {
+function createQueue<Data>(redis: RedisTarget, prefix: string, name: string, removeFinished: number | boolean) {
   const client = new Redis(checksConnection(redis));
-  const queue = new Queue<CheckJob>(checksQueueName, {
+  const queue = new Queue<Data>(name, {
     prefix,
     connection: client,
-    defaultJobOptions: { attempts: 1, removeOnComplete: 100, removeOnFail: 100 },
+    defaultJobOptions: { attempts: 1, removeOnComplete: removeFinished, removeOnFail: removeFinished },
   });
-  queue.on('error', () => console.error('The checks queue connection failed.'));
+  queue.on('error', () => console.error(`The ${name} queue connection failed.`));
   return {
     client,
     queue,
@@ -40,7 +42,16 @@ export function createChecksQueue(redis: RedisTarget, prefix = checksPrefix) {
   };
 }
 
+export function createChecksQueue(redis: RedisTarget, prefix = checksPrefix) {
+  return createQueue<CheckJob>(redis, prefix, checksQueueName, 100);
+}
+
+export function createNotificationsQueue(redis: RedisTarget, prefix = checksPrefix) {
+  return createQueue<NotificationJob>(redis, prefix, notificationsQueueName, true);
+}
+
 export type ChecksQueue = ReturnType<typeof createChecksQueue>['queue'];
+export type NotificationsQueue = ReturnType<typeof createNotificationsQueue>['queue'];
 
 export function dispatchJobId(runId: string, attempt: number) {
   return `${runId}-${attempt}`;

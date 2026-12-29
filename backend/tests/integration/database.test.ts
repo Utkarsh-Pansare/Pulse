@@ -4,7 +4,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runMigrations } from '../../src/db/migrate.js';
 import { createTestPool, withTransaction } from '../../src/db/pool.js';
 
-const migrations = ['001_users.sql', '002_monitors.sql', '003_monitor_runs_and_results.sql'];
+const migrations = [
+  '001_users.sql', '002_monitors.sql', '003_monitor_runs_and_results.sql', '004_incidents_and_notifications.sql',
+];
 
 function insertUser(client: PoolClient, id: string, email: string) {
   return client.query(

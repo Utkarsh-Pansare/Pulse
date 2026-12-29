@@ -7,7 +7,9 @@ import { validateAuthEnvironment } from '../../src/config/env.js';
 import { createTestPool } from '../../src/db/pool.js';
 import { signSession } from '../../src/modules/auth/session.js';
 import { applyCheck } from '../../src/modules/checks/apply.js';
-import { claimRun } from '../../src/modules/checks/runs.js';
+import { claimRun, reserveManual } from '../../src/modules/checks/runs.js';
+import { dispatchChecks } from '../../src/scheduling/dispatch.js';
+import type { Priority, SchedulingMode } from '../../src/scheduling/policy.js';
 
 const auth = validateAuthEnvironment({ NODE_ENV: 'test', JWT_SECRET: randomBytes(32).toString('hex') });
 const base = '/api/v1/monitors';
@@ -33,6 +35,14 @@ describe('check reservations and history on pulse_test', () => {
     if (!pool) return;
     const owners = [owner, other];
     try {
+      for (const table of ['notifications', 'incident_events']) {
+        await pool.query(
+          `DELETE FROM ${table} WHERE incident_id IN (
+             SELECT i.id FROM incidents i JOIN monitors m ON m.id = i.monitor_id WHERE m.user_id = ANY($1)
+           )`, [owners],
+        );
+      }
+      await pool.query('DELETE FROM incidents WHERE monitor_id IN (SELECT id FROM monitors WHERE user_id = ANY($1))', [owners]);
       await pool.query('DELETE FROM check_results WHERE monitor_id IN (SELECT id FROM monitors WHERE user_id = ANY($1))', [owners]);
       await pool.query('DELETE FROM monitor_runs WHERE monitor_id IN (SELECT id FROM monitors WHERE user_id = ANY($1))', [owners]);
       await pool.query('DELETE FROM monitors WHERE user_id = ANY($1)', [owners]);
@@ -59,6 +69,51 @@ describe('check reservations and history on pulse_test', () => {
 
   function read(path: string, account = owner) {
     return api.get(path).set('Cookie', cookie(account));
+  }
+
+  async function scheduledSlot(id: string) {
+    const runId = randomUUID();
+    await pool.query(
+      `INSERT INTO monitor_runs (monitor_id, run_id, revision, kind, scheduled_at, dispatch_attempt)
+       VALUES ($1, $2, 1, 'SCHEDULED', clock_timestamp(), 1)`, [id, runId],
+    );
+    return runId;
+  }
+
+  async function schedulingState(id: string) {
+    const { rows: [row] } = await pool.query(
+      'SELECT health, healthy_streak, first_failure_at, last_check_at, next_check_at FROM monitors WHERE id = $1', [id],
+    );
+    return row;
+  }
+
+  async function seedDue(mode: SchedulingMode, tick: Date, fixtures: Array<[Priority, number]>) {
+    const ids = fixtures.map(() => randomUUID());
+    await pool.query(
+      `INSERT INTO monitors (id, user_id, name, url, priority, scheduling_mode, latency_threshold_ms, next_check_at)
+       SELECT fixture.id, $1, 'Ordering fixture', 'http://127.0.0.1:4000/healthy', fixture.priority, $2, 500,
+         $3::timestamptz + fixture.offset_ms * interval '1 millisecond'
+       FROM unnest($4::uuid[], $5::text[], $6::integer[]) AS fixture(id, priority, offset_ms)`,
+      [owner, mode, tick, ids, fixtures.map(([priority]) => priority), fixtures.map(([, offset]) => offset)],
+    );
+    return ids;
+  }
+
+  async function dispatchOrder(ids: string[], tick?: Date, backlog = 0) {
+    const dispatched: string[] = [];
+    await dispatchChecks(pool, {
+      isPaused: async () => false,
+      getJobCounts: async () => ({ waiting: backlog }),
+      addBulk: async (jobs) => {
+        dispatched.push(...jobs.map(({ data }) => data.runId));
+        return [];
+      },
+    }, { rate: backlog ? 1 : 50, leaseMs: 10_000, priorityAgingMs: 5000, monitorIds: ids }, tick);
+    const { rows } = await pool.query<{ monitor_id: string; run_id: string }>(
+      'SELECT monitor_id, run_id FROM monitor_runs WHERE run_id = ANY($1::uuid[])', [dispatched],
+    );
+    const monitors = new Map(rows.map(({ run_id, monitor_id }) => [run_id, monitor_id]));
+    return dispatched.map((runId) => monitors.get(runId));
   }
 
   it('serializes manual reservations and preserves a cancelled receipt with an account-wide limit', async () => {
@@ -135,11 +190,7 @@ describe('check reservations and history on pulse_test', () => {
 
   it('rolls back an invalid result and commits a single scheduled observation under concurrent application', async () => {
     const id = await monitor();
-    const runId = randomUUID();
-    await pool.query(
-      `INSERT INTO monitor_runs (monitor_id, run_id, revision, kind, scheduled_at, dispatch_attempt)
-       VALUES ($1, $2, 1, 'SCHEDULED', now(), 1)`, [id, runId],
-    );
+    const runId = await scheduledSlot(id);
     expect(await claimRun(pool, runId, 2, 10_000)).toBeUndefined();
     const claims = await Promise.all([claimRun(pool, runId, 1, 10_000), claimRun(pool, runId, 1, 10_000)]);
     expect(claims.filter(Boolean)).toHaveLength(1);
@@ -159,11 +210,105 @@ describe('check reservations and history on pulse_test', () => {
     const schedule = await read(`${base}/${id}`).expect(200);
     expect(schedule.body.data).toMatchObject({
       lastCheckAt: result.finishedAt,
-      nextCheckAt: new Date(Date.parse(startedAt) + 30_000).toISOString(),
+      nextCheckAt: new Date(Date.parse(result.finishedAt) + 5_000).toISOString(),
       health: 'SUSPECTED',
     });
+    expect(await schedulingState(id)).toMatchObject({ healthy_streak: 0, first_failure_at: new Date(result.finishedAt) });
     const history = await read(`${base}/${id}/checks`).expect(200);
     expect(history.body.data).toHaveLength(1);
     expect(history.body.data[0]).toMatchObject({ runId, outcome: 'FAILED', httpStatus: 500 });
+
+    const confirmation = await scheduledSlot(id);
+    const claimed = await claimRun(pool, confirmation, 1, 10_000);
+    const followUp = { ...result, startedAt: new Date(Date.now() - 100).toISOString(), finishedAt: new Date().toISOString() };
+    expect(await applyCheck(pool, confirmation, claimed!.token, followUp)).toBe(true);
+    expect(await schedulingState(id)).toMatchObject({
+      healthy_streak: 0, health: 'DOWN', first_failure_at: new Date(result.finishedAt),
+      next_check_at: new Date(Date.parse(followUp.startedAt) + 30_000),
+    });
+  }, timeout);
+
+  it('commits the tenth healthy result once and isolates stale, replayed, manual and gap results', async () => {
+    const id = await monitor();
+    await pool.query("UPDATE monitors SET healthy_streak = 9, health = 'HEALTHY' WHERE id = $1", [id]);
+    const runId = await scheduledSlot(id);
+    const expired = await claimRun(pool, runId, 1, 10_000);
+    await pool.query(
+      `UPDATE monitor_runs SET started_at = now() - interval '2 seconds', lease_until = now() - interval '1 second'
+       WHERE run_id = $1`, [runId],
+    );
+    expect(await dispatchOrder([id])).toEqual([id]);
+    const claim = await claimRun(pool, runId, 2, 10_000);
+    const startedAt = new Date(Date.now() - 100).toISOString();
+    const result = {
+      startedAt, finishedAt: new Date().toISOString(), durationMs: 100,
+      outcome: 'HEALTHY' as const, httpStatus: 200, errorKind: null,
+    };
+    expect(await applyCheck(pool, runId, expired!.token, 'WORKER_LOST')).toBe(false);
+    expect(await applyCheck(pool, runId, claim!.token, result)).toBe(true);
+    const adapted = await schedulingState(id);
+    expect(adapted).toMatchObject({
+      healthy_streak: 10, next_check_at: new Date(Date.parse(startedAt) + 60_000), last_check_at: new Date(result.finishedAt),
+    });
+    expect(await applyCheck(pool, runId, claim!.token, result)).toBe(false);
+    expect(await applyCheck(pool, runId, expired!.token, result)).toBe(false);
+
+    const manual = await reserveManual(pool, owner, id, () => {});
+    expect(await dispatchOrder([id])).toEqual([id]);
+    const manualClaim = await claimRun(pool, manual.run_id, 1, 10_000);
+    expect(await applyCheck(pool, manual.run_id, manualClaim!.token, { ...result, outcome: 'DEGRADED' })).toBe(true);
+    expect(await schedulingState(id)).toEqual(adapted);
+
+    const gap = await scheduledSlot(id);
+    const gapClaim = await claimRun(pool, gap, 1, 10_000);
+    expect(await applyCheck(pool, gap, gapClaim!.token, 'MISSED')).toBe(false);
+    expect(await schedulingState(id)).toMatchObject({
+      healthy_streak: adapted.healthy_streak, last_check_at: adapted.last_check_at, health: adapted.health,
+    });
+    const { rows } = await pool.query('SELECT outcome FROM check_results WHERE run_id = $1', [runId]);
+    expect(rows).toEqual([{ outcome: 'HEALTHY' }]);
+  }, timeout);
+
+  it('orders homogeneous workloads deterministically and ages LOW at exact boundaries', async () => {
+    const tick = new Date('2026-01-01T00:00:20Z');
+    const fixtures: Array<[Priority, number]> = [
+      ['LOW', -4_999], ['STANDARD', -2_000], ['LOW', -5_000], ['LOW', -10_000],
+      ['CRITICAL', -100], ['STANDARD', -2_000], ['LOW', -9_999], ['CRITICAL', 1],
+    ];
+    for (const mode of ['FIXED', 'PRIORITY', 'ADAPTIVE'] as const) {
+      const ids = await seedDue(mode, tick, fixtures);
+      const [below, standard, tied, criticalRank, critical, sameDeadline, oneRank, future] = ids;
+      const standardOrder = [standard, sameDeadline].sort();
+      const expected = mode === 'FIXED'
+        ? [criticalRank, oneRank, tied, below, ...standardOrder, critical]
+        : [criticalRank, critical, oneRank, tied, ...standardOrder, below];
+      expect(await dispatchOrder(ids, tick)).toEqual(expected);
+      expect((await pool.query('SELECT run_id FROM monitor_runs WHERE monitor_id = $1', [future])).rowCount).toBe(0);
+    }
+  }, timeout);
+
+  it('keeps fixed monitors at tier-neutral rank in a mixed workload', async () => {
+    const tick = new Date('2026-01-01T00:00:20Z');
+    const [fixedLow, fixedCritical] = await seedDue('FIXED', tick, [['LOW', -2_000], ['CRITICAL', -1_000]]);
+    const [standard, critical] = await seedDue('PRIORITY', tick, [['STANDARD', -1_500], ['CRITICAL', -100]]);
+    expect(await dispatchOrder([fixedCritical, fixedLow, standard, critical], tick)).toEqual([
+      critical, fixedLow, standard, fixedCritical,
+    ]);
+  }, timeout);
+
+  it('ranks before limiting, then serves aged work despite a new critical arrival', async () => {
+    const tick = new Date('2026-01-01T00:00:20Z');
+    const low = await seedDue('PRIORITY', tick, Array.from({ length: 52 }, () => ['LOW', -1_000]));
+    const [critical] = await seedDue('PRIORITY', tick, [['CRITICAL', 0]]);
+    const readyLow = [...low].sort()[0];
+    await pool.query(
+      `INSERT INTO monitor_runs (monitor_id, run_id, revision, kind, scheduled_at, dispatch_after)
+       VALUES ($1, $2, 1, 'SCHEDULED', $3, $4)`, [readyLow, randomUUID(), new Date(tick.getTime() - 1000), tick],
+    );
+    expect(await dispatchOrder([...low, critical], tick, 1)).toEqual([critical]);
+
+    const agedTick = new Date(tick.getTime() + 10_000);
+    const [newCritical] = await seedDue('PRIORITY', agedTick, [['CRITICAL', 0]]);
+    expect(await dispatchOrder([...low, newCritical], agedTick, 1)).toEqual([readyLow]);
   }, timeout);
 });

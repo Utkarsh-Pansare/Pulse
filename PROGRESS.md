@@ -1,37 +1,31 @@
 # Pulse — Current handoff
 
-**Phase 05 of 12 complete.** The authenticated API reserves manual checks in PostgreSQL. The scheduler dispatches scheduled and manual runs through the BullMQ `checks` queue. Independent workers reuse `probeOnce`, and PostgreSQL applies each result at most once. All configured modes use fixed 5 s, 30 s, and 60 s intervals by tier for this phase.
+**Phase 08 of 12 complete.** The scheduler dispatches due checks and notifications on independent loops. The email worker claims notification attempts atomically, sends outside the database transaction, and finalizes only an unexpired matching claim. PostgreSQL schedules retries after 5 and 10 seconds, with three total claims. Expired claims use the same limit. A stable Message-ID identifies the notification across attempts. An SMTP acceptance followed by a worker crash before PostgreSQL records it can still produce a duplicate.
 
-## Working changes
+## Phase 08 files and local setup
 
-- Created `backend/migrations/003_monitor_runs_and_results.sql`, `backend/src/queues/index.ts`, `backend/src/scheduler.ts`, `backend/src/scheduling/dispatch.ts`, `backend/src/workers/check-worker.ts`, and `backend/src/modules/checks/{runs,apply,routes}.ts`.
-- Created `backend/tests/unit/dispatch.test.ts` and `backend/tests/integration/{checks,pipeline}.test.ts`.
-- Updated `backend/src/{app,server,config/env,scheduling/policy}.ts`, `backend/src/modules/monitors/{queries,routes}.ts`, `backend/tests/integration/database.test.ts`, `backend/package.json`, the root `package-lock.json`, `.env.example`, and this handoff.
-- Added backend dependencies `bullmq` 6.9.4 for dispatch and workers and `ioredis` 6.2.0 for the owned Redis client. Added `dev:scheduler`, `dev:checks`, and `test:pipeline`. Extended `test:db` to run the checks API and persistence tests.
-- Added `REDIS_URL`, `TEST_REDIS_URL`, `SCHEDULER_TICK_MS`, `CHECK_CONCURRENCY`, `CHECK_RATE_PER_SECOND`, `CHECK_LEASE_MS`, and `MANUAL_CHECK_LIMIT_PER_MINUTE` to `.env.example`. The pipeline uses Redis database 1 and a fresh queue prefix.
-- Implemented `POST /api/v1/monitors/:id/checks` for manual requests, `GET /api/v1/monitors/:id/checks` for filtered history, and `GET /api/v1/monitors/:id/checks/:runId` for receipts and results.
+- Added `backend/src/modules/notifications/{delivery,mail,routes}.ts`, `backend/src/workers/email-worker.ts`, and `backend/src/modules/events/stream.ts`.
+- Updated `backend/src/{app,server,scheduler}.ts`, `backend/src/middleware/auth.ts`, `backend/src/queues/index.ts`, `backend/src/config/env.ts`, `backend/package.json`, `package-lock.json`, and `.env.example`.
+- Added `backend/tests/unit/delivery.test.ts` and `backend/tests/integration/{notifications,events,email-pipeline}.test.ts`.
+- Added `nodemailer` for local SMTP and dev dependencies `smtp-server`, `@types/nodemailer`, and `@types/smtp-server` for the capture fixture and TypeScript. Phase 08 uses the existing migration 004 schema.
+- Run `npm.cmd run dev:email --workspace backend` with the scheduler for manual delivery demos. A separate local capture inbox is needed for demos. Automated pipeline tests start their own temporary loopback inbox on an ephemeral port. The email process uses `SMTP_HOST`, `SMTP_PORT`, and `MAIL_FROM`. Example values are `127.0.0.1`, `1025`, and `pulse@example.test`.
 
-Scheduled observations provisionally set health to Healthy, Degraded, or Suspected. Gaps preserve previous health and indicate stale coverage. Manual observations leave scheduled state intact. Incident and streak transitions remain assigned to Phase 07.
+`GET /api/v1/notifications` returns authenticated owner-scoped notification history. `GET /api/v1/events` streams refresh and heartbeat frames with one shared non-overlapping poll. Monitor summary updates trigger targeted refreshes. Reconnect and periodic account-wide reconciliation cover missed updates and records without a monitor timestamp change. The API closes streams on revocation, expiry, disconnect, or shutdown.
 
 ## Verification
 
 | Command | Actual result |
 |---|---|
-| `wsl.exe -d Ubuntu -- redis-cli INFO server` | Redis 8.0.5 |
-| `wsl.exe -d Ubuntu -- redis-cli ping` | `PONG` |
-| `wsl.exe -d Ubuntu -- redis-cli CONFIG GET maxmemory-policy` | `noeviction` |
-| `npm.cmd ci` | Passed with zero reported vulnerabilities |
+| `wsl.exe -d Ubuntu -- redis-cli ping` | PONG |
+| `npm.cmd ci --no-audit --no-fund --fetch-retries=1` | Passed from the root lockfile |
 | `npm.cmd run typecheck --workspace backend` | Passed |
 | `npm.cmd run build --workspace backend` | Passed |
-| `npm.cmd test --workspace backend` | 159 passed |
+| `npm.cmd test --workspace backend` | 201 passed |
 | `npm.cmd test --workspace simulator` | 11 passed |
-| `npm.cmd run test:db --workspace backend` | 16 passed on `pulse_test`, including the migration ledger |
-| `npm.cmd run test:pipeline --workspace backend` | 6 passed in 72.53 s with Windows Node, Redis database 1, `pulse_test`, and an isolated loopback simulator |
-| `npm.cmd run db:migrate --workspace backend` | Applied `003_monitor_runs_and_results.sql` on `pulse_dev` after verification |
-| `npm.cmd run db:migrate --workspace backend` again | `No pending migrations.` |
+| `npm.cmd run test:db --workspace backend` | 34 passed on guarded `pulse_test`, including 3 migration checks, 5 notification tests, and 3 live SSE tests |
+| `npm.cmd run test:pipeline --workspace backend` | 11 passed in 84.53 s after the passing database suite. The first run passed all 3 new SMTP tests and 7 of 8 existing pipeline tests. The existing pause-during-probe case hit a probe timeout and passed on rerun. |
+| `git diff --check` | Passed, including a whitespace scan of new files |
 
-The application Redis client received `PONG`. The pipeline persisted one scheduled healthy result and one manual timeout with the manual schedule intact. It passed duplicate delivery, replay, per-worker concurrency and shared rate checks, pause during a live probe, shutdown, failed enqueue, lost job, lease recovery, stale result rejection, and coverage gap checks. Database tests covered ownership, limits, history, interruption, and rollback.
+The initial database run passed 33 of 34 cases. The SSE test now accepts the UTF-8 charset parameter Express adds to the event-stream media type. The full database rerun verified framing, owner isolation, coalescing, heartbeat, logout, expiry, reconnect, and poll cleanup. The SMTP cases verified two accepted messages for the normal opening and resolution, zero for disabled notifications, no extra delivery on replay, one accepted retry after an initial 451, permanent failure, exhausted retries, and continued monitoring during a stalled SMTP send.
 
-Windows DNS returned `ENOTFOUND` for the Neon test endpoint. Verification used an IPv4 DNS fallback scoped to the test processes for that endpoint, retaining the hostname and TLS verification. A temporary foreground WSL keepalive preserved Windows loopback connectivity during the pipeline. The test workers, simulator, and keepalive exited, fixtures were deleted, and a Redis scan found zero Phase 05 test queue keys. The workspace lacked Git metadata, so review used the changed files and the phase path list.
-
-**Next assignment** — Phase 06 when assigned. Use the fixed Phase 05 behavior as the baseline. No outstanding Phase 05 verification blockers.
+Both full runs left the fixture inventory unchanged at two older pipeline owners with 21 monitors and seven slots. Scans found zero check or email pipeline keys in Redis databases 0 and 1. The local SMTP inboxes, simulators, workers, and temporary WSL keepalives shut down. The passing run used normal Neon connectivity and TLS verification.

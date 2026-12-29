@@ -3,35 +3,19 @@ import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
 import { loadCheckEnvironment } from './config/env.js';
 import { createDevelopmentPool } from './db/pool.js';
-import { createChecksQueue } from './queues/index.js';
+import { dispatchNotifications } from './modules/notifications/delivery.js';
+import { createChecksQueue, createNotificationsQueue } from './queues/index.js';
 import { dispatchChecks } from './scheduling/dispatch.js';
 
-export function startScheduler(
-  pool: Pool,
-  config: ReturnType<typeof loadCheckEnvironment>,
-  options: { prefix?: string; monitorIds?: string[] } = {},
-) {
-  let connection: ReturnType<typeof createChecksQueue> | undefined;
+function startLoop(tick: () => Promise<void>, tickMs: number) {
   let timer: NodeJS.Timeout | undefined;
   let current: Promise<void>;
   let stopping = false;
 
-  async function tick() {
-    try {
-      connection ??= createChecksQueue(config.redis, options.prefix);
-      await dispatchChecks(pool, connection.queue, { ...config, monitorIds: options.monitorIds });
-    } catch {
-      console.error('A checks scheduler tick failed. Pending work will be reconciled.');
-      const failedConnection = connection;
-      connection = undefined;
-      await failedConnection?.close().catch(() => console.error('Could not close the checks queue.'));
-    } finally {
-      if (!stopping) timer = setTimeout(runTick, config.tickMs);
-    }
-  }
-
   function runTick() {
-    current = tick();
+    current = tick().finally(() => {
+      if (!stopping) timer = setTimeout(runTick, tickMs);
+    });
   }
   runTick();
 
@@ -39,7 +23,43 @@ export function startScheduler(
     stopping = true;
     clearTimeout(timer);
     await current;
-    await connection?.close();
+  };
+}
+
+export function startScheduler(
+  pool: Pool,
+  config: ReturnType<typeof loadCheckEnvironment>,
+  options: { prefix?: string; monitorIds?: string[]; notifications?: boolean } = {},
+) {
+  let checks: ReturnType<typeof createChecksQueue> | undefined;
+  let notifications: ReturnType<typeof createNotificationsQueue> | undefined;
+  const stopChecks = startLoop(async () => {
+    try {
+      checks ??= createChecksQueue(config.redis, options.prefix);
+      await dispatchChecks(pool, checks.queue, { ...config, monitorIds: options.monitorIds });
+    } catch {
+      console.error('A checks scheduler tick failed. Pending work will be reconciled.');
+      const failed = checks;
+      checks = undefined;
+      await failed?.close().catch(() => console.error('Could not close the checks queue.'));
+    }
+  }, config.tickMs);
+
+  const stopNotifications = (options.notifications ?? options.monitorIds === undefined) ? startLoop(async () => {
+    try {
+      notifications ??= createNotificationsQueue(config.redis, options.prefix);
+      await dispatchNotifications(pool, notifications.queue, options.monitorIds);
+    } catch {
+      console.error('A notification scheduler tick failed. Pending work will be reconciled.');
+      const failed = notifications;
+      notifications = undefined;
+      await failed?.close().catch(() => console.error('Could not close the notifications queue.'));
+    }
+  }, config.tickMs) : undefined;
+
+  return async () => {
+    await Promise.all([stopChecks(), stopNotifications?.()]);
+    await Promise.all([checks?.close(), notifications?.close()]);
   };
 }
 
@@ -48,7 +68,7 @@ async function main() {
   const pool = await createDevelopmentPool();
   pool.on('error', () => console.error('An idle scheduler database connection failed.'));
   const stop = startScheduler(pool, config);
-  console.log('Pulse checks scheduler started.');
+  console.log('Pulse scheduler started.');
 
   let shuttingDown = false;
   const shutdown = async () => {

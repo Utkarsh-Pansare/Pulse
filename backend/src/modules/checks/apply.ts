@@ -1,6 +1,8 @@
 import type { Pool } from 'pg';
 import { withTransaction } from '../../db/pool.js';
-import { nextFixedDueAt } from '../../scheduling/policy.js';
+import { scheduleObservation } from '../../scheduling/policy.js';
+import { findOpenIncident, recordIncidentEvent } from '../incidents/queries.js';
+import { transitionIncident } from '../incidents/transition.js';
 import type { ProbeResult } from './probe.js';
 import { databaseNow, finishGap, isCurrent, lockRunById, type GapReason } from './runs.js';
 
@@ -32,13 +34,27 @@ export async function applyCheck(pool: Pool, runId: string, token: string, resul
         result.durationMs, result.outcome, result.httpStatus, result.errorKind],
     );
     if (inserted.rowCount && slot.kind === 'SCHEDULED') {
-      const due = nextFixedDueAt(monitor.priority, new Date(result.startedAt), now);
-      // Incident transitions and streaks start in Phase 07. Preserve existing incident state.
+      const incident = await findOpenIncident(client, monitor.id);
+      const finishedAt = new Date(result.finishedAt);
+      const transition = transitionIncident(monitor, incident, result, finishedAt);
+      const { health, event, firstFailureAt, confirmFailure } = transition;
+      if (event) await recordIncidentEvent(client, monitor.id, runId, event, now);
+      const schedule = scheduleObservation({
+        mode: monitor.scheduling_mode,
+        priority: monitor.priority,
+        healthyStreak: monitor.healthy_streak,
+        confirmFailure,
+        startedAt: new Date(result.startedAt),
+        finishedAt,
+        outcome: result.outcome,
+        incident: event?.type === 'RESOLVED' ? 'RESOLVED' : health === 'DOWN' || health === 'RECOVERING' ? 'OPEN' : 'NONE',
+        now,
+      });
       await client.query(
         `UPDATE monitors SET last_check_at = $2, next_check_at = $3, updated_at = $4,
-           health = CASE WHEN health IN ('DOWN', 'RECOVERING') OR first_failure_at IS NOT NULL THEN health ELSE $5 END
+           health = $5, healthy_streak = $6, first_failure_at = $7
          WHERE id = $1`,
-        [monitor.id, result.finishedAt, due, now, result.outcome === 'FAILED' ? 'SUSPECTED' : result.outcome],
+        [monitor.id, finishedAt, schedule.nextCheckAt, now, health, schedule.healthyStreak, firstFailureAt],
       );
     }
     await client.query('DELETE FROM monitor_runs WHERE run_id = $1', [runId]);

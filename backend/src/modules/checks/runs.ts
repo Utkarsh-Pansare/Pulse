@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../../db/pool.js';
 import { ApiError } from '../../middleware/error.js';
-import { nextFixedDueAt, normalIntervalMs, type Priority } from '../../scheduling/policy.js';
+import { nextFixedDueAt, normalIntervalMs, type Priority, type SchedulingMode } from '../../scheduling/policy.js';
 
 export type RunKind = 'SCHEDULED' | 'MANUAL';
 export type GapReason = 'MISSED' | 'WORKER_LOST' | 'INTERRUPTED';
@@ -25,6 +25,10 @@ export type RunMonitor = {
   revision: number;
   status: 'ACTIVE' | 'PAUSED' | 'ARCHIVED';
   priority: Priority;
+  scheduling_mode: SchedulingMode;
+  health: string;
+  healthy_streak: number;
+  first_failure_at: Date | null;
   url: string;
   latency_threshold_ms: number;
 };
@@ -90,9 +94,10 @@ export async function claimRun(pool: Pool, runId: string, attempt: number, lease
   });
 }
 
-// Call with the monitor and slot locked. A gap preserves previous evidence about endpoint health.
+// Call with the monitor and any existing slot locked. A gap preserves previous evidence about endpoint health.
 export async function finishGap(
-  client: PoolClient, slot: RunSlot, reason: GapReason, now: Date, currentMonitor?: RunMonitor,
+  client: PoolClient, slot: Pick<RunSlot, 'run_id' | 'monitor_id' | 'revision' | 'kind' | 'scheduled_at' | 'started_at'>,
+  reason: GapReason, now: Date, currentMonitor?: RunMonitor,
 ) {
   const inserted = await client.query(
     `INSERT INTO check_results (run_id, monitor_id, revision, kind, scheduled_at, started_at, finished_at, outcome, error_kind)

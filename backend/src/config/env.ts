@@ -71,6 +71,7 @@ export function validateCheckEnvironment(env: NodeJS.ProcessEnv, process: 'sched
   return {
     ...config,
     tickMs: process === 'worker' ? 500 : positiveInteger(env, 'SCHEDULER_TICK_MS', 500),
+    priorityAgingMs: process === 'worker' ? 5000 : positiveInteger(env, 'PRIORITY_AGING_MS', 5000),
     concurrency: process === 'scheduler' ? 10 : positiveInteger(env, 'CHECK_CONCURRENCY', 10),
   };
 }
@@ -86,6 +87,33 @@ export function loadCheckEnvironment(role: 'scheduler' | 'worker' | 'pipeline') 
 export function loadCheckWorkerEnvironment() {
   const checks = loadCheckEnvironment('worker');
   return { ...checks, monitors: validateMonitorEnvironment(process.env) };
+}
+
+export function validateMailEnvironment(env: NodeJS.ProcessEnv) {
+  const host = (env.SMTP_HOST ?? '127.0.0.1').toLowerCase();
+  if (!['127.0.0.1', '::1', 'localhost'].includes(host)) {
+    throw new Error('SMTP_HOST must be a loopback address or localhost.');
+  }
+  const port = positiveInteger(env, 'SMTP_PORT', 1025);
+  if (port > 65535) throw new Error('SMTP_PORT must be between 1 and 65535.');
+  const from = env.MAIL_FROM ?? 'pulse@example.test';
+  if (!/^[\w.!#$%&'*+/=?^\x60{|}~-]+@[a-z\d-]+(?:\.[a-z\d-]+)+$/i.test(from)) {
+    throw new Error('MAIL_FROM must be a plain email address.');
+  }
+  return { host: host === 'localhost' ? '127.0.0.1' : host, port, from };
+}
+
+export type MailConfig = ReturnType<typeof validateMailEnvironment>;
+
+export function loadEmailWorkerEnvironment() {
+  loadRootEnvironment();
+  if (validateNodeEnvironment(process.env) !== 'development') {
+    throw new Error('Use development mode for local email delivery or the isolated pipeline suite for tests.');
+  }
+  return {
+    redis: parseRedisTarget(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379/0', 'REDIS_URL'),
+    mail: validateMailEnvironment(process.env),
+  };
 }
 
 export function validateAuthEnvironment(env: NodeJS.ProcessEnv) {
