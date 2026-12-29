@@ -1,0 +1,38 @@
+{
+  "name": "backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:api": "tsx watch src/server.ts",
+    "dev:scheduler": "tsx src/scheduler.ts",
+    "dev:checks": "tsx src/workers/check-worker.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "test": "vitest run tests/unit/ tests/integration/health.test.ts tests/integration/probe.test.ts",
+    "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts",
+    "test:pipeline": "vitest run tests/integration/pipeline.test.ts"
+  },
+  "dependencies": {
+    "@node-rs/argon2": "^2.2.2",
+    "bullmq": "^6.9.4",
+    "cookie": "^2.0.2",
+    "express": "^5.1.0",
+    "ioredis": "^6.2.0",
+    "ipaddr.js": "^2.5.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.15.5",
+    "@types/supertest": "^6.0.3",
+    "supertest": "^7.1.4",
+    "tsx": "^4.20.5",
+    "typescript": "~5.9.2",
+    "vitest": "^5.1.2"
+  }
+}
