@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -185,8 +185,10 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     });
   }
 
-  function sawRequest(path: string) {
-    return eventually('simulator request', async () => seen.includes(path) ? true : undefined, 6000);
+  async function waitForSimulatorRequest(path: string) {
+    for await (const [req] of on(simulator, 'request', { signal: AbortSignal.timeout(6_000) })) {
+      if ((req as IncomingMessage).url === path) return;
+    }
   }
 
   it('runs a scheduled healthy check and a manual timeout through Redis and acknowledges a replay', async () => {
@@ -261,26 +263,25 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
   }, timeout);
 
   it('pauses during a slow check and interrupts a live probe on worker shutdown', async () => {
-    const slow = '/slow?pause';
+    // Keep the probe in flight until the pause can invalidate its revision.
+    const hanging = '/timeout?pause';
     const stopping = '/timeout?shutdown';
-    const paused = await makeMonitor(slow);
+    const paused = await makeMonitor(hanging);
     const stopped = await makeMonitor(stopping);
     const worker = await startWorker();
     const receipt = await manual(paused);
-    const pausing = sawRequest(slow).then(() =>
+    const pausing = waitForSimulatorRequest(hanging).then(() =>
       api.patch(`${base}/${paused}/status`).set('Cookie', cookie).set('Origin', auth.appOrigin)
         .send({ status: 'PAUSED' }).expect(200));
-    await dispatchChecks(pool, producer.queue, { ...config, monitorIds: [paused] });
-    await pausing;
+    await Promise.all([pausing, dispatchChecks(pool, producer.queue, { ...config, monitorIds: [paused] })]);
     const result = await poll(receipt.headers.location);
     expect(result).toMatchObject({ outcome: 'GAP', errorKind: 'INTERRUPTED', startedAt: expect.any(String) });
     expect(await state(paused)).toMatchObject({ health: 'UNKNOWN', last_check_at: null, next_check_at: null });
-    expect(seen.filter((path) => path === slow)).toHaveLength(1);
+    expect(seen.filter((path) => path === hanging)).toHaveLength(1);
 
     const second = await manual(stopped);
-    await dispatchChecks(pool, producer.queue, { ...config, monitorIds: [stopped] });
-    await sawRequest(stopping);
-    await worker.close();
+    const stoppingWorker = waitForSimulatorRequest(stopping).then(() => worker.close());
+    await Promise.all([stoppingWorker, dispatchChecks(pool, producer.queue, { ...config, monitorIds: [stopped] })]);
     expect(await poll(second.headers.location)).toMatchObject({ outcome: 'GAP', errorKind: 'INTERRUPTED' });
     expect(await state(stopped)).toMatchObject({ health: 'UNKNOWN', last_check_at: null });
     expect(await slot(stopped)).toBeUndefined();
