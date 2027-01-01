@@ -41,11 +41,13 @@ export type MonitorRow = {
 
 type ListOptions = { page: number; limit: number; status?: Status; health?: Health; priority?: Priority };
 
+export const coverageGapSql = `EXISTS (SELECT 1 FROM check_results c WHERE c.monitor_id = monitors.id
+  AND c.kind = 'SCHEDULED' AND c.outcome = 'GAP'
+  AND c.finished_at > COALESCE(monitors.last_check_at, '-infinity'))`;
+
 const columns = `id, name, url, priority, scheduling_mode, latency_threshold_ms, notifications_enabled,
                  status, health, last_check_at, next_check_at, created_at, updated_at,
-                 EXISTS (SELECT 1 FROM check_results c WHERE c.monitor_id = monitors.id
-                   AND c.kind = 'SCHEDULED' AND c.outcome = 'GAP'
-                   AND c.finished_at > COALESCE(monitors.last_check_at, '-infinity')) AS has_coverage_gap`;
+                 ${coverageGapSql} AS has_coverage_gap`;
 
 function freshDueAt(priority: Priority) {
   return initialDueAt(priority, Date.now(), Math.random());

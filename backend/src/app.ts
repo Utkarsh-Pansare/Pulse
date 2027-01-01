@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { validateMonitorEnvironment, type AuthConfig, type MonitorConfig } from './config/env.js';
 import { requireWriteOrigin } from './middleware/auth.js';
 import { ApiError, apiErrorHandler, apiNotFound } from './middleware/error.js';
+import { createAnalyticsRouter } from './modules/analytics/routes.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { createChecksRouter } from './modules/checks/routes.js';
 import { createEventStream, type StreamTiming } from './modules/events/stream.js';
@@ -26,7 +27,7 @@ export function createApp({
   });
 
   const api = express.Router();
-  api.use(['/auth', '/monitors', '/incidents', '/notifications', '/events'], (_request, response, next) => {
+  api.use(['/auth', '/monitors', '/incidents', '/notifications', '/events', '/analytics'], (_request, response, next) => {
     response.set('Cache-Control', 'no-store');
     next();
   });
@@ -40,6 +41,7 @@ export function createApp({
   });
   api.use(express.json({ strict: false }));
   api.use('/auth', createAuthRouter(getPool, auth));
+  api.use(createAnalyticsRouter(getPool, auth));
   const monitorRouter = createMonitorRouter(getPool, auth, monitors);
   monitorRouter.use(createChecksRouter(getPool, manualCheckLimit));
   api.use('/monitors', monitorRouter);

@@ -12,7 +12,7 @@
     "start": "node dist/server.js",
     "db:migrate": "tsx src/db/migrate.ts",
     "test": "vitest run tests/unit/ tests/integration/health.test.ts tests/integration/probe.test.ts",
-    "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts tests/integration/incidents.test.ts tests/integration/notifications.test.ts tests/integration/events.test.ts",
+    "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts tests/integration/incidents.test.ts tests/integration/notifications.test.ts tests/integration/events.test.ts tests/integration/analytics.test.ts",
     "test:pipeline": "vitest run --no-file-parallelism tests/integration/pipeline.test.ts tests/integration/email-pipeline.test.ts"
   },
   "dependencies": {
