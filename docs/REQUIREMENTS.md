@@ -2,7 +2,7 @@
 
 **Repository path** `docs/REQUIREMENTS.md` · MVP specification · 28 December 2026
 
-Use these IDs in phase documents and tests. Implement only the assigned phase. This specification consolidates the earlier Day 1 and FR/NFR drafts. Product scope lives in `docs/PROJECT.md`.  
+These requirements define expected behavior and engineering targets. See the [project scope](PROJECT.md) and [benchmark reports](benchmarks/phase-11a.md) for the distinction between targets and measured results.
 
 **Audience** — Developers monitoring their own approved HTTP health endpoints from a single location.
 
@@ -123,7 +123,7 @@ The following are proposed acceptance criteria for the MVP. Performance figures 
 
 **Design trade-off** — Increasing a low-priority interval from 60 to 120 seconds saves requests but can hide a 40-second outage entirely. Request savings alone cannot establish success.
 
-**Evidence to retain** — Record configuration, workload seed, sample counts, execution commands and actual results. Identify synthetic workloads explicitly. For each phase, report which acceptance tests ran and any failures in `PROGRESS.md`.
+**Evidence to retain** — The benchmark reports record configuration, workload seed, sample counts, commands and measured results. Keep simulated measurements separate from live pipeline observations.
 
 ## 4. Deferred beyond the MVP
 

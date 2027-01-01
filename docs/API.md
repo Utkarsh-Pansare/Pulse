@@ -2,7 +2,7 @@
 
 **Repository path** `docs/API.md` · MVP · 28 December 2026
 
-Implement only routes assigned to the current phase. This document owns the public wire format. Use `DATABASE.md` for persistence, `REQUIREMENTS.md` for behavior and `ARCHITECTURE.md` for worker coordination. Generate OpenAPI documentation from these contracts during implementation.
+This document describes the authenticated full-stack API. See the [database design](DATABASE.md) for persistence, the [requirements](REQUIREMENTS.md) for behavior, and the [architecture](ARCHITECTURE.md) for worker coordination.
 
 ## 1. Conventions
 
@@ -151,4 +151,4 @@ Terminate each event with a blank line. A null monitorId requests an account-wid
 - Follow a 202 receipt through completion. Repeat while busy. Confirm manual checks have no scheduled side effects.
 - Replay a failed scheduled run. Expect one observation, one incident transition and at most one notification for that transition.
 - Verify empty analytics, mixed successful and failed observations, timeouts, coverage gaps, boundary timestamps and open incidents spanning buckets.
-- Keep simulator controls, workers and benchmarking tools outside the public API. Add integration tests only in the phase owning each route.
+- Simulator controls, worker entry points and benchmarking tools are outside the application API. Integration tests cover authenticated routes and resource ownership.

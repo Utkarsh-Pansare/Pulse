@@ -2,7 +2,7 @@
 
 **Repository path** `docs/DATABASE.md` · MVP · 28 December 2026
 
-Use this contract for naming, constraints and persistence. Follow `REQUIREMENTS.md` for behavior and `ARCHITECTURE.md` for process boundaries. Create only the migrations assigned to the current phase.
+This document describes the database schema, persistence rules and safeguards. See the [requirements](REQUIREMENTS.md) for behavior and the [architecture](ARCHITECTURE.md) for process boundaries.
 
 ## Environment isolation
 
@@ -13,7 +13,7 @@ Use this contract for naming, constraints and persistence. Follow `REQUIREMENTS.
 
 Use separate Neon projects and credentials. Keep the same migration files in both environments. Use small independent pg pools with direct TLS connections. Never clone development data into tests. Only the operator configures credentials in the ignored root .env.
 
-Before any database test, validate both URLs without connecting to development. Require different direct Neon endpoint hosts, different expected database names and TLS. Reject missing, swapped or ambiguous values. Never use a default or fall back to DATABASE_URL. Verify current_database() on the selected connection before migrations or writes. Run tests with test-only fixtures and targeted cleanup. No database drops, blanket truncations or production access. See Phase 01 for negative tests.
+Before any database test, validate both URLs without connecting to development. Require different direct Neon endpoint hosts, different expected database names and TLS. Reject missing, swapped or ambiguous values. Never use a default or fall back to DATABASE_URL. Verify current_database() on the selected connection before migrations or writes. Use test-only fixtures and targeted cleanup. [Database target guard tests](../backend/tests/unit/database-target.test.ts)
 
 ## 1. Data model
 
@@ -186,7 +186,7 @@ Use partial unique indexes for conditional uniqueness. Defer partitions, aggrega
 
 ## 5. Migrations and verification
 
-- Place forward-only SQL files under `backend/migrations/NNN_description.sql`. Use the next unused three-digit number. Each phase names exact files. Apply in order and track migrations in schema_migrations (filename text PK, applied_at timestamptz default now()). Commit each schema change and ledger record together. Never rewrite an applied migration.
+- Place forward-only SQL files under `backend/migrations/NNN_description.sql` and use the next unused number. The runner applies them in order and records each migration in `schema_migrations` in the same transaction as the schema change.
 - Create users before monitors, monitors before slots/results/incidents, and both results and incidents before events. Add notifications after incidents. No tables for future features.
 - In a disposable PostgreSQL database apply migrations from empty, then rerun and expect no pending changes. Verify owner isolation, one slot per monitor, one open incident, one result per run and one notification per transition.
 - Race two claimants, replay a completed result, expire a worker token and force a transaction rollback after the result insert. Verify no partial transitions, duplicate counts or overwritten newer state. Confirm a second incident can open after the first resolves.

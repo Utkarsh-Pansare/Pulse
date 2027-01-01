@@ -1,8 +1,6 @@
 # Pulse — System architecture
 
-**Repository path** `docs/ARCHITECTURE.md` · MVP · 28 December 2026
-
-Use this document for component boundaries and execution order. `PROJECT.md` defines scope. `REQUIREMENTS.md` owns timings, rules and acceptance criteria. Implement only the assigned phase. Names below describe logical fields and operations. The database and API documents will define exact contracts.
+This document describes component boundaries, execution order, and recovery. See the [requirements](REQUIREMENTS.md) for timing and behavior, the [database design](DATABASE.md) for durable state, and the [API contract](API.md) for wire formats.
 
 ## 1. Runtime layout
 
@@ -10,7 +8,8 @@ One TypeScript backend, one PostgreSQL database and one Redis instance per envir
 
 ```mermaid
 flowchart TD
-    UI[React dashboard] -->|REST and SSE| API[Express API]
+    UI[React dashboard] -->|REST| API[Express API]
+    API -->|Owner-scoped SSE refresh| UI
     API --> DB[(PostgreSQL)]
     S[Scheduler] -->|Claim and reconcile| DB
     S -->|Dispatch| Q[(Redis and BullMQ)]
@@ -19,7 +18,7 @@ flowchart TD
     W -->|GET| T[Approved endpoint or simulator]
     W -->|Commit observation| DB
     E --> DB
-    E --> M[Mail provider or local test inbox]
+    E --> M[Local SMTP capture inbox]
 ```
 
 | Component | Owns |
@@ -45,10 +44,10 @@ Use two queues, `checks` and `notifications`. Jobs carry stable run or notificat
 
 ## 3. Dispatch and recovery
 
-Use one durable pending or running slot per monitor. A run has a stable ID, type, monitor revision, due time, execution token and expiry. The database document can represent this slot on the monitor row. Use the run ID as the unique result key.
+The `monitor_runs` table holds one durable pending or running slot per monitor. A run has a stable ID, type, monitor revision, due time, execution token and expiry. The run ID is the unique result key.
 
 1. The scheduler selects a bounded batch of active, due monitors with free slots. Lock selected rows in a short transaction. Reserve each slot once and commit before contacting Redis.
-2. Enqueue the reserved IDs. Use a deterministic job ID per dispatch attempt. If enqueue fails or the scheduler stops after commit, the next sweep finds undispatched or overdue pending slots. Retry with the same run identity.
+2. Enqueue the reserved IDs with deterministic job IDs per dispatch attempt. A later sweep inspects eligible pending slots. It preserves a live queue job and retries absent or terminal jobs with the same run identity after checking that the reservation still matches.
 3. Once the queue admits a job under its shared rate limit, a worker claims a pending slot atomically, checks its revision and active state, and assigns a fresh execution token and expiry. A duplicate delivery without a valid claim exits without making a request.
 4. Enforce the shared request budget and bounded parallelism across workers. For the MVP use one scheduler dispatch budget, a bounded queue backlog and configured worker concurrency whose sum fits the deployment cap. Enforce the start-rate limit across the checks queue, including manual and confirmation checks.
 5. Release database locks before network I/O. Apply a two-second request deadline. Choose a lease longer than the deadline plus persistence margin. Abort execution on loss of ownership. Never start a second check while a valid reservation is running.
@@ -98,17 +97,17 @@ Enforce at most one open incident per monitor in PostgreSQL. Maintain separate h
 
 ## 6. Delivery and dashboard
 
-**Email.** The scheduler also dispatches due pending notification records. Claim delivery attempts atomically and reclaim expired claims. Retry transient errors with bounded backoff. Persist final delivery or failure. Use the notification ID as a provider idempotency key where supported. An ambiguous provider response may cause duplicate delivery. Never reopen an incident because email failed.
+**Email.** The scheduler dispatches pending notification records. The email worker claims attempts atomically, reclaims expired claims, and retries transient errors with bounded backoff. It records delivery or failure and uses a stable Message-ID per notification. An SMTP acceptance followed by a crash before recording delivery can still produce a duplicate.
 
 **Live updates.** Serve REST and SSE through the same origin. Use an HttpOnly JWT cookie for both, secure in production, with same-site and origin checks on state changes. For the MVP, use one API process with a shared periodic query for changed monitor summaries among connected owners. Send owner-scoped invalidations after observing committed changes. The browser refetches the affected data. Refresh on reconnect and periodically reconcile missed events. Close streams on sign-out or authentication expiry. Avoid a separate event broker.
 
-**Analytics.** Start with indexed PostgreSQL queries scoped by owner, monitor and time window. Exclude manual runs and coverage gaps from check success. Report stale periods and timeout counts separately. Add aggregates only after measuring a query bottleneck. Never average precomputed percentiles.
+**Analytics.** PostgreSQL aggregates scheduled results by owner, monitor, and time window. Check success excludes manual runs and coverage gaps. Latency percentiles use successful response durations. Failed observations and missing evidence remain distinct.
 
 ## 7. Deployment and verification
 
-Run the API, scheduler and workers natively on Windows. Use separate Neon projects pulse-dev and pulse-test with separate credentials, isolated data and direct TLS connections. Phase 05 adds Redis inside WSL2. Keep test queues isolated. Use local mail capture in Phase 08. No local Docker dependency.
+Run the API, scheduler and workers as separate local processes. Use separate Neon development and test projects with distinct credentials and direct TLS connections. On Windows, Redis runs in WSL2. Integration tests use isolated queue prefixes and a loopback SMTP capture inbox.
 
-Stop polling and workers after development. Use short controlled test windows and check compute, storage and transfer usage before scaling up. Record database region and cold starts separately from steady-state latency. Reserve container verification for CI or remote Linux in Phase 12. Deploy the same processes on a single EC2 host behind Nginx with HTTPS and SSE buffering disabled. Keep database and Redis private. One host, one scheduler and one database remain failure points. Defer multi-host failover.
+Cloudflare Pages serves a browser-only demo with a local simulation state. The authenticated full stack runs locally on demand. A hosted full stack would need persistent background processes, private access to PostgreSQL and Redis, and same-origin HTTPS routing for the dashboard, REST, and unbuffered SSE. See the [deployment guide](DEPLOYMENT.md).
 
 | Injected condition | Required observation |
 |---|---|
@@ -120,4 +119,4 @@ Stop polling and workers after development. Use short controlled test windows an
 | Email provider offline | Checks continue and notification retries remain visible |
 | Browser reconnects | Fresh owner-scoped snapshot restores the dashboard |
 
-Run the benchmark protocol in `REQUIREMENTS.md` against controlled simulator targets only. Record commands, observed outcomes and unresolved risks in the phase handoff.
+The [benchmark reports](benchmarks/phase-11a.md) record commands, controlled simulator workloads, measured results, and open questions.

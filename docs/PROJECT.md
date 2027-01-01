@@ -1,7 +1,5 @@
 # Pulse — Adaptive API Monitoring and Incident Detection
 
-**Repository path** `docs/PROJECT.md` · **Stage** Pre-implementation · **Scope** One-month MVP
-
 Pulse is a self-hosted web application for developers who maintain several HTTP services. A developer registers approved health endpoints, chooses their importance and receives an alert when Pulse confirms an outage. Monitoring continues after the browser closes.
 
 ## Product goal
@@ -26,10 +24,8 @@ The central experiment asks whether adaptive scheduling reduces work without hid
 | Monitoring | One monitoring location, operator-approved read-only endpoints, bounded concurrency, timeouts and explicit failure categories |
 | Scheduling | Fixed intervals, priority ordering with aging, and adaptive intervals based on health and criticality |
 | Incidents and alerts | Suspected failure, confirmation, recovery, deduplicated incident transitions, dashboard updates and asynchronous email |
-| Dashboard | Overview, monitors, monitor details, incidents and settings. Show latency percentiles, check success, observed incident duration and coverage gaps |
+| Dashboard | Overview, monitor details, incidents, notifications and settings. Show check success, latency percentiles, coverage gaps and incident times |
 | Validation | Controlled failure simulator, automated tests and repeatable comparisons of all three policies |
-
-Keep the UI small. Use tables, status labels and a latency chart. Support the full create-to-recovery workflow before adding visual polish.
 
 ## Technical direction
 
@@ -40,11 +36,11 @@ Use a single repository and a modular Node.js backend. Run the API, scheduler an
 | Web client | TypeScript, React, Vite, Tailwind CSS and Recharts |
 | HTTP and live updates | Express, REST under `/api/v1`, JWT authentication and Server-Sent Events |
 | Durable state | Neon PostgreSQL in separate development and test projects, parameterized SQL via `pg` and versioned SQL migrations |
-| Background work | BullMQ backed by native Redis in WSL2 from Phase 05 for monitoring and notification jobs |
-| Verification | Vitest, Supertest, controlled simulator and k6 |
-| Delivery | npm, deployment-only Docker Compose, OpenAPI documentation, GitHub Actions, Nginx and a single AWS EC2 deployment target |
+| Background work | BullMQ backed by Redis for monitoring and notification jobs |
+| Verification | Vitest, Supertest, a controlled simulator and a TypeScript benchmark harness |
+| Delivery | npm workspaces and a browser-only Cloudflare Pages demo. See the [deployment guide](DEPLOYMENT.md) |
 
-Introduce dependencies only when the assigned phase uses them. Run Node and React on Windows without Docker Desktop. Database work needs internet access and two Neon projects. Offline health and unit checks need neither database. Keep email local during development. Container builds and deployment checks belong to Phase 12 on CI or a remote host.
+The full stack runs locally with Node.js, separate Neon databases, local Redis and optional SMTP capture. Offline unit checks run without those services. The public demo uses an independent browser-only build.
 
 ## Correctness rules
 
@@ -67,12 +63,4 @@ The MVP is ready to demonstrate when a fresh checkout can run locally from docum
 
 ## Deferred work
 
-Leave team roles, billing, arbitrary public URLs, authenticated probes, multiple regions, dependency correlation, automatic remediation and AI features for later. Avoid microservices, Kafka, Kubernetes and a separate time-series store in the MVP.
-
-## Instructions for Codex sessions
-
-This overview defines product scope. It does not authorize implementation. Finish the foundational documents before application coding begins.
-
-When implementation starts, read root `AGENTS.md`, `PROGRESS.md` and the assigned document under `docs/implementation/`. Follow the phase’s file list, shared contracts, exclusions and verification steps. Update progress with actual results and stop at the phase boundary.
-
-Use `docs/REQUIREMENTS.md` for exact rules and tests, `docs/ARCHITECTURE.md` for execution flows, `docs/DATABASE.md` for persistence, `docs/API.md` for wire formats and `docs/STRUCTURE.md` for file placement. These are planned companion documents. Surface conflicting contracts before changing shared behavior.
+Leave team roles, billing, arbitrary public URLs, authenticated probes, multiple regions, dependency correlation, automatic remediation and AI features for later.
