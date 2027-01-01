@@ -104,6 +104,7 @@ describe('check reservations and history on pulse_test', () => {
     await dispatchChecks(pool, {
       isPaused: async () => false,
       getJobCounts: async () => ({ waiting: backlog }),
+      getJobState: async () => 'unknown',
       addBulk: async (jobs) => {
         dispatched.push(...jobs.map(({ data }) => data.runId));
         return [];
@@ -115,6 +116,78 @@ describe('check reservations and history on pulse_test', () => {
     const monitors = new Map(rows.map(({ run_id, monitor_id }) => [run_id, monitor_id]));
     return dispatched.map((runId) => monitors.get(runId));
   }
+
+  it.each(['claim', 'pause'] as const)('discards a stale missing-job decision after a monitor %s during lookup', async race => {
+    const { rows: [time] } = await pool.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+    const [id] = await seedDue('PRIORITY', time.now, [['STANDARD', 0]]);
+    const options = { monitorIds: [id], rate: 20, priorityAgingMs: 5000, leaseMs: 10_000 };
+    const additions: string[] = [];
+    let runId = '';
+    let claimedToken: string | undefined;
+    const queue = {
+      isPaused: async () => false, getJobCounts: async () => ({ waiting: 0 }),
+      async getJobState(): Promise<'unknown'> {
+        if (race === 'claim') {
+          const claimed = await claimRun(pool, runId, 1, options.leaseMs);
+          claimedToken = claimed?.token;
+          expect(Boolean(claimedToken)).toBe(true);
+        } else {
+          await pool.query("UPDATE monitors SET status = 'PAUSED', next_check_at = NULL, revision = revision + 1 WHERE id = $1", [id]);
+        }
+        return 'unknown';
+      },
+      addBulk: async (jobs: { data: { runId: string } }[]) => {
+        additions.push(...jobs.map(job => job.data.runId));
+        return [];
+      },
+    };
+    await dispatchChecks(pool, queue, options, time.now);
+    [runId] = additions;
+    const { rows: [slot] } = await pool.query<{ dispatch_after: Date }>(
+      'SELECT dispatch_after FROM monitor_runs WHERE monitor_id = $1', [id],
+    );
+    await dispatchChecks(pool, queue, options, new Date(+slot.dispatch_after + 1));
+    expect(additions).toEqual([runId]);
+    const { rows: [current] } = await pool.query(
+      'SELECT state, dispatch_attempt FROM monitor_runs WHERE monitor_id = $1', [id],
+    );
+    expect(current).toEqual({ state: race === 'claim' ? 'RUNNING' : 'PENDING', dispatch_attempt: 1 });
+    expect(Boolean(await claimRun(pool, runId, 1, options.leaseMs))).toBe(false);
+    expect(await applyCheck(pool, runId, randomUUID(), 'INTERRUPTED')).toBe(false);
+  }, timeout);
+
+  it('checks retries beyond protected slots without consuming publication capacity', async () => {
+    const { rows: [time] } = await pool.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+    const ids = await seedDue('PRIORITY', time.now, Array.from({ length: 51 }, () => ['LOW', 0]));
+    const runs = ids.map(() => randomUUID());
+    await pool.query(`INSERT INTO monitor_runs (monitor_id,run_id,revision,kind,scheduled_at,dispatch_attempt,dispatch_after)
+      SELECT id,run_id,1,'SCHEDULED',$3,1,$3::timestamptz + ord * interval '1 millisecond'
+      FROM unnest($1::uuid[], $2::uuid[]) WITH ORDINALITY AS picked(id,run_id,ord)`, [ids, runs, time.now]);
+    const inspected: string[] = [];
+    const dispatched: string[] = [];
+    const queue = {
+      isPaused: async () => false, getJobCounts: async () => ({ waiting: 1 }),
+      async getJobState(jobId: string): Promise<'waiting' | 'unknown'> {
+        inspected.push(jobId);
+        return jobId === `${runs[50]}-1` ? 'unknown' : 'waiting';
+      },
+      addBulk: async (jobs: { data: { runId: string } }[]) => {
+        dispatched.push(...jobs.map(job => job.data.runId));
+        return [];
+      },
+    };
+    const options = { monitorIds: ids, rate: 1, priorityAgingMs: 5000, leaseMs: 10_000 };
+    const tick = new Date(+time.now + 100);
+    await dispatchChecks(pool, queue, options, tick);
+    expect(inspected).toHaveLength(50);
+    expect(dispatched).toEqual([]);
+    await dispatchChecks(pool, queue, options, tick);
+    expect(inspected).toHaveLength(51);
+    expect(dispatched).toEqual([runs[50]]);
+    const { rows } = await pool.query(`SELECT dispatch_attempt, count(*)::int AS count FROM monitor_runs
+      WHERE monitor_id = ANY($1::uuid[]) GROUP BY dispatch_attempt ORDER BY dispatch_attempt`, [ids]);
+    expect(rows).toEqual([{ dispatch_attempt: 1, count: 50 }, { dispatch_attempt: 2, count: 1 }]);
+  }, timeout);
 
   it('serializes manual reservations and preserves a cancelled receipt with an account-wide limit', async () => {
     const id = await monitor();

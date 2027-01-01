@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { JobState } from 'bullmq';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { validateCheckEnvironment } from '../../src/config/env.js';
@@ -55,7 +56,7 @@ describe('checks queue settings', () => {
 });
 
 describe('dispatch', () => {
-  function pendingSlot() {
+  function pendingSlot(leaseMs = 6000) {
     const monitorId = randomUUID();
     const runId = randomUUID();
     let now = 0;
@@ -66,11 +67,20 @@ describe('dispatch', () => {
       if (sql === 'BEGIN') inTransaction = true;
       if (sql === 'COMMIT' || sql === 'ROLLBACK') inTransaction = false;
       if (sql.includes('SELECT clock_timestamp() AS now')) return { rows: [{ now: new Date(now) }] };
-      if (sql.includes('SELECT m.id, r.run_id')) return { rows: now >= after ? [{ id: monitorId, run_id: runId }] : [] };
+      if (sql.includes('SELECT m.id, r.run_id')) return { rows: now < after ? [] : [{ id: monitorId,
+        monitor_id: monitorId, run_id: runId, revision: 1, dispatch_attempt: attempt,
+        scheduled_at: new Date(0).toISOString(), retry_at: attempt ? new Date(after).toISOString() : null }] };
       if (sql.includes('INSERT INTO monitor_runs AS slot')) {
         attempt += 1;
         after = now + Number(params?.[3]);
         return { rows: [{ monitor_id: monitorId, run_id: runId, dispatch_attempt: attempt }] };
+      }
+      if (sql.includes('UPDATE monitor_runs AS r')) {
+        expect(params?.[2]).toEqual([attempt]);
+        const requeue = (params?.[6] as boolean[])[0];
+        if (requeue) attempt++;
+        after = now + Number(params?.[7]);
+        return { rows: [{ monitor_id: monitorId, run_id: runId, dispatch_attempt: attempt, requeue }] };
       }
       return { rows: [] };
     });
@@ -78,14 +88,33 @@ describe('dispatch', () => {
     const queue = {
       isPaused: vi.fn(async () => false),
       getJobCounts: vi.fn(async () => ({ waiting: 0 })),
+      getJobState: vi.fn(async (_jobId: string): Promise<JobState | 'unknown'> => {
+        expect(inTransaction).toBe(false);
+        return 'unknown';
+      }),
       addBulk: vi.fn(async () => {
         expect(inTransaction).toBe(false);
         return [];
       }),
     };
-    const tick = () => dispatchChecks(pool, queue, { leaseMs: 6000, rate: 10, priorityAgingMs: 5000 });
+    const tick = () => dispatchChecks(pool, queue, { leaseMs, rate: 10, priorityAgingMs: 5000 }, new Date(now));
     return { tick, runId, queue, query, advance: (ms: number) => { now += ms; } };
   }
+
+  it('preserves a queued attempt across the retry threshold and while active before claim', async () => {
+    const { tick, queue, runId, advance } = pendingSlot(10_000);
+    await tick();
+    queue.getJobState.mockResolvedValueOnce('waiting').mockResolvedValueOnce('active');
+    advance(3333);
+    await tick();
+    expect(queue.addBulk).toHaveBeenCalledExactlyOnceWith([
+      { name: 'checks', data: { runId }, opts: { jobId: dispatchJobId(runId, 1) } },
+    ]);
+    advance(3333);
+    await tick();
+    expect(queue.getJobState.mock.calls).toEqual([[dispatchJobId(runId, 1)], [dispatchJobId(runId, 1)]]);
+    expect(queue.addBulk).toHaveBeenCalledTimes(1);
+  });
 
   it('commits before enqueue and only redelivers after the reconciliation deadline', async () => {
     const { tick, queue, runId, advance } = pendingSlot();
@@ -101,6 +130,29 @@ describe('dispatch', () => {
     }]]));
   });
 
+  it('defers an uncertain lookup and preserves delayed, prioritized and dependent jobs', async () => {
+    const { tick, queue, runId, advance } = pendingSlot();
+    await tick();
+    queue.getJobState.mockRejectedValueOnce(new Error('Redis unavailable'))
+      .mockResolvedValueOnce('delayed').mockResolvedValueOnce('prioritized').mockResolvedValueOnce('waiting-children');
+    for (let i = 0; i < 4; i++) {
+      advance(1999);
+      await tick();
+      expect(queue.getJobState).toHaveBeenCalledTimes(i);
+      advance(1);
+      await tick();
+      expect(queue.getJobState).toHaveBeenCalledTimes(i + 1);
+      expect(queue.addBulk).toHaveBeenCalledTimes(1);
+    }
+    queue.getJobState.mockResolvedValueOnce('failed');
+    advance(2000);
+    await tick();
+    expect(queue.getJobState.mock.calls.every(([id]) => id === dispatchJobId(runId, 1))).toBe(true);
+    expect(queue.addBulk.mock.lastCall).toEqual([[
+      { name: 'checks', data: { runId }, opts: { jobId: dispatchJobId(runId, 2) } },
+    ]]);
+  });
+
   it('reconciles leases even when a full queue prevents new reservations', async () => {
     const { tick, queue, query } = pendingSlot();
     queue.getJobCounts.mockResolvedValue({ waiting: 20 });
@@ -111,13 +163,13 @@ describe('dispatch', () => {
   });
 
   it('applies the remaining queue budget before reservation and restores selection order after the write', async () => {
-    const first = { id: randomUUID(), run_id: null };
-    const second = { id: randomUUID(), run_id: randomUUID() };
+    const first = { id: randomUUID(), run_id: null, retry_at: null };
+    const second = { id: randomUUID(), run_id: randomUUID(), retry_at: null };
     const now = new Date('2026-01-01T00:00:00Z');
     const query = vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql.includes('SELECT clock_timestamp() AS now')) return { rows: [{ now }] };
       if (sql.includes('SELECT m.id, r.run_id')) {
-        expect(sql).toMatch(/ORDER BY [\s\S]+ DESC, COALESCE\(r.scheduled_at, m.next_check_at\), m.id LIMIT/);
+        expect(sql).toContain('ORDER BY rank DESC, due, m.id LIMIT $5 FOR UPDATE OF m SKIP LOCKED');
         expect(params?.slice(2)).toEqual([now, 5000, 2]);
         return { rows: [first, second] };
       }
@@ -133,7 +185,8 @@ describe('dispatch', () => {
     const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pool;
     const addBulk = vi.fn(async () => []);
     await dispatchChecks(pool, {
-      isPaused: async () => false, getJobCounts: async () => ({ waiting: 17, active: 1 }), addBulk,
+      isPaused: async () => false, getJobCounts: async () => ({ waiting: 17, active: 1 }),
+      getJobState: async () => 'unknown', addBulk,
     }, { leaseMs: 6000, rate: 10, priorityAgingMs: 5000 });
     const [firstRunId] = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO monitor_runs AS slot'))![1]![5] as string[];
     expect(addBulk).toHaveBeenCalledExactlyOnceWith([

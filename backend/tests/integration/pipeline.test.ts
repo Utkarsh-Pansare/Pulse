@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'bullmq';
 import type { Pool } from 'pg';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -13,10 +14,10 @@ import { createTestPool } from '../../src/db/pool.js';
 import { signSession } from '../../src/modules/auth/session.js';
 import { applyCheck } from '../../src/modules/checks/apply.js';
 import { claimRun, type RunSlot } from '../../src/modules/checks/runs.js';
-import { checksQueueName, createChecksQueue, dispatchJobId } from '../../src/queues/index.js';
+import { checksConnection, checksQueueName, createChecksQueue, dispatchJobId, type CheckJob } from '../../src/queues/index.js';
 import { startScheduler } from '../../src/scheduler.js';
 import { dispatchChecks } from '../../src/scheduling/dispatch.js';
-import { startCheckWorker } from '../../src/workers/check-worker.js';
+import { processCheckJob, startCheckWorker } from '../../src/workers/check-worker.js';
 
 const timeout = 35_000;
 const auth = validateAuthEnvironment({ NODE_ENV: 'test', JWT_SECRET: randomBytes(32).toString('hex') });
@@ -292,7 +293,8 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     const tick = () => dispatchChecks(pool, queue, options);
     const fail = vi.fn().mockRejectedValue(new Error('Simulated enqueue failure'));
     await expect(dispatchChecks(pool, {
-      isPaused: () => queue.isPaused(), getJobCounts: (...types) => queue.getJobCounts(...types), addBulk: fail,
+      isPaused: () => queue.isPaused(), getJobCounts: (...types) => queue.getJobCounts(...types),
+      getJobState: id => queue.getJobState(id), addBulk: fail,
     }, options)).rejects.toThrow('Simulated enqueue failure');
     const reserved = await slot(id);
     const runId = reserved.run_id;
@@ -333,6 +335,76 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     await completed(dispatchJobId(runId, 4));
     expect(await state(id)).toMatchObject({ health: 'HEALTHY', first_failure_at: null, healthy_streak: 1 });
     expect(seen.filter((requestPath) => requestPath === path)).toHaveLength(1);
+  }, timeout);
+
+  it('keeps an ambiguously published job waiting then active until one worker claims it', async () => {
+    const namespace = `${prefix}-ambiguous`;
+    const connection = makeQueue(namespace);
+    const queue = connection.queue;
+    const path = '/healthy?ambiguous-publish';
+    const id = await makeMonitor(path, -100);
+    const options = { ...config, leaseMs: 10_000, monitorIds: [id] };
+    const adapter = {
+      isPaused: () => queue.isPaused(), getJobCounts: (...types: Parameters<typeof queue.getJobCounts>) => queue.getJobCounts(...types),
+      getJobState: (id: string) => queue.getJobState(id),
+      addBulk: async (jobs: Parameters<typeof queue.addBulk>[0]) => {
+        await queue.addBulk(jobs);
+        throw new Error('Simulated lost publish acknowledgement');
+      },
+    };
+    await expect(dispatchChecks(pool, adapter, options)).rejects.toThrow('Simulated lost publish acknowledgement');
+    const initial = await slot(id);
+    const jobId = dispatchJobId(initial.run_id, 1);
+    const nextRetry = async () => {
+      const { rows: [row] } = await pool.query<{ dispatch_after: Date }>(
+        'SELECT dispatch_after FROM monitor_runs WHERE monitor_id = $1', [id],
+      );
+      return new Date(+row.dispatch_after + 1);
+    };
+    expect(await queue.getJobState(jobId)).toBe('waiting');
+    await dispatchChecks(pool, { ...adapter, getJobState: async () => { throw new Error('Temporary lookup failure'); } },
+      options, await nextRetry());
+    await dispatchChecks(pool, queue, options, await nextRetry());
+    expect(await queue.getJobState(jobId)).toBe('waiting');
+    expect((await slot(id)).dispatch_attempt).toBe(1);
+
+    let release!: () => void;
+    const readyToClaim = new Promise<void>(resolve => { release = resolve; });
+    const worker = new Worker<CheckJob>(checksQueueName, async job => {
+      await readyToClaim;
+      await processCheckJob(pool, job, options.leaseMs, monitorConfig, new AbortController().signal);
+    }, { prefix: namespace, connection: checksConnection(config.redis, true), concurrency: 1 });
+    worker.on('error', () => {});
+    workerClosers.push(async () => { release(); await worker.close(); });
+    await eventually('original attempt active before claim', async () => await queue.getJobState(jobId) === 'active' || undefined);
+    await dispatchChecks(pool, queue, options, await nextRetry());
+    await dispatchChecks(pool, queue, options, await nextRetry());
+    expect(await queue.getJobState(jobId)).toBe('active');
+    expect((await slot(id)).dispatch_attempt).toBe(1);
+    expect(await queue.getJob(dispatchJobId(initial.run_id, 2))).toBeUndefined();
+    release();
+    expect(await observation(id)).toMatchObject({ run_id: initial.run_id, outcome: 'HEALTHY' });
+    await completed(jobId, connection);
+    expect(Boolean(await claimRun(pool, initial.run_id, 1, options.leaseMs))).toBe(false);
+    expect(seen.filter(requestPath => requestPath === path)).toHaveLength(1);
+  }, timeout);
+
+  it('expires an abandoned pending slot even while the original queue entry is waiting', async () => {
+    const connection = makeQueue(`${prefix}-pending-expiry`);
+    const { queue } = connection;
+    const path = '/failure?pending-expiry';
+    const id = await makeMonitor(path, -100);
+    const options = { ...config, monitorIds: [id] };
+    await dispatchChecks(pool, queue, options);
+    const pending = await slot(id);
+    const jobId = dispatchJobId(pending.run_id, 1);
+    expect(await queue.getJobState(jobId)).toBe('waiting');
+    await dispatchChecks(pool, queue, options, new Date(+pending.scheduled_at + 30_001));
+    expect(await observation(id)).toMatchObject({ run_id: pending.run_id, outcome: 'GAP', error_kind: 'MISSED', started_at: null });
+    expect(await slot(id)).toBeUndefined();
+    expect(Boolean(await claimRun(pool, pending.run_id, 1, options.leaseMs))).toBe(false);
+    expect(await queue.getJob(dispatchJobId(pending.run_id, 2))).toBeUndefined();
+    expect(seen).not.toContain(path);
   }, timeout);
 
   it('records a single gap for work that expired outside its useful window', async () => {
