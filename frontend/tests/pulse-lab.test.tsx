@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { buildScenario } from '../src/lab/scenarios';
+// Load the dashboard before interaction waits so they measure routing and requests.
+import '../src/pages/OverviewPage';
 import { PulseLabPage } from '../src/pages/PulseLabPage';
 
 const click = (name: string) => fireEvent.click((name === 'Play' || name === 'Pause'
@@ -170,11 +172,25 @@ describe('public routing', () => {
     }
     vi.stubGlobal('EventSource', Source);
     const me = vi.fn(() => Response.json({ data: { id: 'owner', name: 'Fixture Owner', email: 'owner@example.test' } }));
-    vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/auth/me') ? me()
-      : Response.json({ data: { activeMonitorCount: 0, openIncidentCount: 0, metrics: {} } })));
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const url = new URL(path, window.location.origin);
+      switch (url.pathname) {
+        case '/api/v1/auth/me':
+          return me();
+        case '/api/v1/analytics/overview':
+          return Response.json({ data: { to: '2026-06-02T09:00:00.000Z', activeMonitorCount: 0, openIncidentCount: 0,
+            metrics: { completedChecks: 0, gapCount: 0, p95Ms: null, successRatePct: null } } });
+        case '/api/v1/monitors':
+        case '/api/v1/incidents':
+          return Response.json({ data: [], meta: { page: 1, limit: Number(url.searchParams.get('limit')), hasNext: false } });
+        default:
+          throw new Error(`Unexpected request to ${url.pathname}`);
+      }
+    }));
     history.replaceState(null, '', '/');
     render(<App />);
     const nav = await screen.findByRole('navigation', { name: 'Main navigation' });
+    await screen.findByText('0 active monitors');
     await waitFor(() => expect(connections).toHaveLength(1));
     fireEvent.click(within(nav).getByRole('link', { name: 'How it works' }));
     await screen.findByRole('heading', { name: 'Take an API offline.' });
@@ -182,6 +198,7 @@ describe('public routing', () => {
     expect(me).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('link', { name: 'Back to Pulse' }));
     await screen.findByRole('navigation', { name: 'Main navigation' });
+    await screen.findByText('0 active monitors');
     await waitFor(() => expect(connections).toHaveLength(2));
     expect(me).toHaveBeenCalledTimes(2);
   });
