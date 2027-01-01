@@ -8,6 +8,7 @@ import type { Pool } from 'pg';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSimulatorServer } from '../../../simulator/src/server.js';
+import { rankJob, withPrioritized } from '../../bench/queue-order.js';
 import { createApp } from '../../src/app.js';
 import { loadCheckEnvironment, validateAuthEnvironment, validateMonitorEnvironment } from '../../src/config/env.js';
 import { createTestPool } from '../../src/db/pool.js';
@@ -405,6 +406,61 @@ describe('real checks pipeline with an isolated Redis queue and simulator', () =
     expect(Boolean(await claimRun(pool, pending.run_id, 1, options.leaseMs))).toBe(false);
     expect(await queue.getJob(dispatchJobId(pending.run_id, 2))).toBeUndefined();
     expect(seen).not.toContain(path);
+  }, timeout);
+
+  it.each(['control', 'ranked'] as const)('orders contended %s jobs with the same cap and recovers a lost job', async arm => {
+    const namespace = `${prefix}-order-${arm}`;
+    const connection = makeQueue(namespace);
+    const { queue } = connection;
+    const blocker = randomUUID();
+    const blockerId = dispatchJobId(blocker, 1);
+    const first = { name: checksQueueName, data: { runId: blocker }, opts: { jobId: blockerId } };
+    await queue.addBulk([arm === 'ranked' ? rankJob(first, 0) : first]);
+    let unblock!: () => void;
+    const gate = new Promise<void>(resolve => { unblock = resolve; });
+    const entered: string[] = [];
+    const worker = new Worker<CheckJob>(checksQueueName, async job => {
+      if (job.data.runId === blocker) return gate;
+      entered.push(job.id!);
+      await processCheckJob(pool, job, 10_000, monitorConfig, new AbortController().signal);
+    }, { prefix: namespace, connection: checksConnection(config.redis, true), concurrency: 1 });
+    worker.on('error', () => {});
+    workerClosers.push(async () => { unblock(); await worker.close(); });
+    await eventually('active blocking job', async () => await queue.getJobState(blockerId) === 'active' || undefined);
+
+    const fixture = await Promise.all(['lost', 'old-low', 'aged', 'critical', 'standard', 'overflow'].map(label =>
+      makeMonitor(`/healthy?order-${arm}-${label}`, -100)));
+    const queueFor = (rank: number) => ({
+      isPaused: () => queue.isPaused(), getJobState: (id: string) => queue.getJobState(id),
+      getJobCounts: (...types: Parameters<typeof queue.getJobCounts>) => queue.getJobCounts(...withPrioritized(types)),
+      addBulk: (jobs: Parameters<typeof queue.addBulk>[0]) => queue.addBulk(arm === 'ranked' ? jobs.map(job => rankJob(job, rank)) : jobs),
+    });
+    const tick = (id: string, rank: number, rate = 3) =>
+      dispatchChecks(pool, queueFor(rank), { ...config, rate, leaseMs: 10_000, monitorIds: [id] });
+    for (const [index, rank] of [0, 0, 2, 2, 1, 2].entries()) await tick(fixture[index], rank);
+    expect(await slot(fixture[5])).toBeUndefined();
+    const counts = await queueFor(0).getJobCounts('waiting', 'active', 'delayed');
+    expect(Object.values(counts).reduce((sum, n) => sum + n, 0)).toBe(6);
+    expect(counts.prioritized).toBe(arm === 'ranked' ? 5 : 0);
+    const slots = await Promise.all(fixture.slice(0, 5).map(slot));
+    const [lost, low, aged, critical, standard] = slots.map(s => dispatchJobId(s.run_id, 1));
+    const eligible = (id: string) => pool.query('UPDATE monitor_runs SET dispatch_after = clock_timestamp() WHERE monitor_id = $1', [id]);
+    await eligible(fixture[2]);
+    await tick(fixture[2], 2, 4);
+    expect((await slot(fixture[2])).dispatch_attempt).toBe(1);
+    await (await queue.getJob(lost))!.remove();
+    await eligible(fixture[0]);
+    await tick(fixture[0], 0);
+    expect((await slot(fixture[0])).dispatch_attempt).toBe(2);
+    const recovered = dispatchJobId(slots[0].run_id, 2);
+
+    unblock();
+    const order = arm === 'ranked' ? [aged, critical, standard, low, recovered] : [low, aged, critical, standard, recovered];
+    await Promise.all(order.map(id => completed(id, connection)));
+    expect(entered).toEqual(order);
+    for (const [index, monitor] of fixture.slice(0, 5).entries()) {
+      expect(await observation(monitor)).toMatchObject({ run_id: slots[index].run_id, outcome: 'HEALTHY' });
+    }
   }, timeout);
 
   it('records a single gap for work that expired outside its useful window', async () => {

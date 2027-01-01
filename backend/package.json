@@ -13,7 +13,12 @@
     "db:migrate": "tsx src/db/migrate.ts",
     "test": "vitest run tests/unit/ tests/integration/health.test.ts tests/integration/probe.test.ts",
     "test:db": "vitest run tests/integration/database.test.ts && vitest run --no-file-parallelism tests/integration/auth.test.ts tests/integration/monitors.test.ts tests/integration/checks.test.ts tests/integration/incidents.test.ts tests/integration/notifications.test.ts tests/integration/events.test.ts tests/integration/analytics.test.ts",
-    "test:pipeline": "vitest run --no-file-parallelism tests/integration/pipeline.test.ts tests/integration/email-pipeline.test.ts"
+    "test:pipeline": "vitest run --no-file-parallelism tests/integration/pipeline.test.ts tests/integration/email-pipeline.test.ts",
+    "bench:test": "tsc --noEmit --target ES2022 --module NodeNext --strict --skipLibCheck --forceConsistentCasingInFileNames bench/metrics.test.ts bench/smoke.ts bench/live.test.ts bench/diagnose.test.ts && vitest run bench/metrics.test.ts bench/live.test.ts bench/diagnose.test.ts",
+    "bench:compare": "tsx bench/compare.ts",
+    "bench:smoke": "tsx bench/smoke.ts",
+    "bench:live": "tsx bench/live.ts",
+    "bench:diagnose": "tsx bench/diagnose.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",

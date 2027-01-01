@@ -1,0 +1,3 @@
+# Preserve benchmark evidence byte for byte across Git checkouts.
+docs/benchmarks/*.json -text
+docs/benchmarks/*.md -text whitespace=-blank-at-eof
