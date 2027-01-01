@@ -1,0 +1,31 @@
+{
+  "name": "frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "build:lab": "npm run typecheck && vite build --mode lab --outDir dist-lab",
+    "preview:lab": "vite preview --mode lab --outDir dist-lab --host 127.0.0.1 --port 4174 --strictPort",
+    "build:demo": "npm run typecheck && vite build --mode demo --outDir dist-demo",
+    "preview:demo": "vite preview --mode demo --outDir dist-demo --host 127.0.0.1 --port 4175 --strictPort",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "recharts": "^3.11.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

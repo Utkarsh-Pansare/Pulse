@@ -1,5 +1,7 @@
 node_modules/
 dist/
+/frontend/dist-lab/
+/frontend/dist-demo/
 coverage/
 *.log
 .env

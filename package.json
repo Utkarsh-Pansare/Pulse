@@ -1,5 +1,5 @@
 {
   "name": "pulse",
   "private": true,
-  "workspaces": ["backend", "simulator"]
+  "workspaces": ["backend", "frontend", "simulator"]
 }
